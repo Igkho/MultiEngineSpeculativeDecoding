@@ -1,0 +1,330 @@
+#pragma once
+#include <gtest/gtest.h>
+#include <cstdint>
+#include <vector>
+
+#include "Block.h"
+#include "VerificationKernels.h"
+#include "helpers.h"
+#include "macros.h"
+
+namespace mespdec {
+
+class VerificationKernelsTest : public ::testing::Test {
+protected:
+    std::unique_ptr<cuda::CudaStream> stream_;
+
+    void SetUp() override {
+        cudaGetLastError();
+        ASSERT_CUDA_SUCCESS(cuda::CudaStream::Create(stream_, cudaStreamNonBlocking));
+    }
+
+    void TearDown() override {
+        cudaGetLastError();
+    }
+};
+
+// ============================================================================
+// 1. Input Tensor Preparation Kernel Tests
+// ============================================================================
+
+TEST_F(VerificationKernelsTest, PrepareForwardTensors_PopulatesAllFiveDeviceTensors) {
+    ForwardInputPack pack{};
+    pack.num_tokens = 4;
+    pack.past_kv_len = 33;
+    pack.num_logits_to_gather = 4;
+    pack.total_seq_len = 37;
+    pack.ctx_len = 4;
+    pack.tokens[0] = 101;
+    pack.tokens[1] = 102;
+    pack.tokens[2] = 103;
+    pack.tokens[3] = 104;
+
+    cuda::Block<int32_t> d_input_ids, d_pos_ids, d_last_ids, d_seq_len, d_ctx_len;
+    ASSERT_CUDA_SUCCESS(d_input_ids.resize_fill(4, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos_ids.resize_fill(4, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_last_ids.resize_fill(4, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_seq_len.resize_fill(1, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_ctx_len.resize_fill(1, 0, *stream_));
+
+    ASSERT_CUDA_SUCCESS(PrepareForwardTensors(
+        pack, d_input_ids.data(), d_pos_ids.data(),
+        d_last_ids.data(), d_seq_len.data(), d_ctx_len.data(), *stream_));
+
+    std::vector<int32_t> h_in, h_pos, h_last, h_seq, h_ctx;
+    ASSERT_CUDA_SUCCESS(d_input_ids.to_vector(h_in, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos_ids.to_vector(h_pos, *stream_));
+    ASSERT_CUDA_SUCCESS(d_last_ids.to_vector(h_last, *stream_));
+    ASSERT_CUDA_SUCCESS(d_seq_len.to_vector(h_seq, *stream_));
+    ASSERT_CUDA_SUCCESS(d_ctx_len.to_vector(h_ctx, *stream_));
+
+    EXPECT_EQ(h_in, (std::vector<int32_t>{101, 102, 103, 104}));
+    EXPECT_EQ(h_pos, (std::vector<int32_t>{33, 34, 35, 36}));
+    EXPECT_EQ(h_last, (std::vector<int32_t>{1, 2, 3, 4}));
+    EXPECT_EQ(h_seq[0], 37);
+    EXPECT_EQ(h_ctx[0], 4);
+}
+
+TEST_F(VerificationKernelsTest, PrepareDraftAndTargetFromDevice_ZeroSyncChaining) {
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_proposals;
+    ASSERT_CUDA_SUCCESS(z_proposals.resize(3, *stream_));
+    z_proposals[0] = 501;
+    z_proposals[1] = 502;
+    z_proposals[2] = 503;
+
+    cuda::Block<int32_t> d_input_ids, d_pos_ids, d_last_ids, d_seq_len, d_ctx_len;
+    ASSERT_CUDA_SUCCESS(d_input_ids.resize_fill(4, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos_ids.resize_fill(4, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_last_ids.resize_fill(4, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_seq_len.resize_fill(1, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_ctx_len.resize_fill(1, 0, *stream_));
+
+    // 1. Test 1-token Draft chaining directly from device/ZeroCopy pointer
+    ASSERT_CUDA_SUCCESS(PrepareDraftForwardFromDevice(
+        &z_proposals.data()[1], /*past_kv_len=*/40, /*total_seq_len=*/41, /*ctx_len=*/33,
+        d_input_ids.data(), d_pos_ids.data(), d_last_ids.data(),
+        d_seq_len.data(), d_ctx_len.data(), *stream_));
+
+    std::vector<int32_t> h_in, h_pos;
+    ASSERT_CUDA_SUCCESS(d_input_ids.to_vector(h_in, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos_ids.to_vector(h_pos, *stream_));
+    EXPECT_EQ(h_in[0], 502);
+    EXPECT_EQ(h_pos[0], 40);
+
+    // 2. Test (cur_k + 1)-token Target Verification preparation from bonus_token + z_proposals
+    ASSERT_CUDA_SUCCESS(PrepareTargetVerificationFromDevice(
+        /*bonus_token=*/500, z_proposals.data(), /*cur_k=*/3,
+        /*past_kv_len=*/40, /*total_seq_len=*/44, /*ctx_len=*/4,
+        d_input_ids.data(), d_pos_ids.data(), d_last_ids.data(),
+        d_seq_len.data(), d_ctx_len.data(), *stream_));
+
+    std::vector<int32_t> h_last, h_seq, h_ctx;
+    ASSERT_CUDA_SUCCESS(d_input_ids.to_vector(h_in, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos_ids.to_vector(h_pos, *stream_));
+    ASSERT_CUDA_SUCCESS(d_last_ids.to_vector(h_last, *stream_));
+    ASSERT_CUDA_SUCCESS(d_seq_len.to_vector(h_seq, *stream_));
+    ASSERT_CUDA_SUCCESS(d_ctx_len.to_vector(h_ctx, *stream_));
+
+    EXPECT_EQ(h_in, (std::vector<int32_t>{500, 501, 502, 503}));
+    EXPECT_EQ(h_pos, (std::vector<int32_t>{40, 41, 42, 43}));
+    EXPECT_EQ(h_last, (std::vector<int32_t>{1, 2, 3, 4}));
+    EXPECT_EQ(h_seq[0], 44);
+    EXPECT_EQ(h_ctx[0], 4);
+}
+
+// ============================================================================
+// 2. ArgMax Tie-Breaking & Vocab Padding Mask Tests (151,665 vs 151,936 / 152,064)
+// ============================================================================
+
+TEST_F(VerificationKernelsTest, ArgMaxRowsKernel_DeterministicTieBreakingMatchesStdMaxElement) {
+    constexpr int32_t kVocabSize = 151665;
+    std::vector<float> h_logits(kVocabSize, -10.0f);
+
+    // Place identical maximum values at multiple indices across different warps and float4 packs,
+    // plus at the scalar tail (151664, since 151665 % 4 == 1).
+    h_logits[137]    = 42.0f; // Expected winner (smallest token index)
+    h_logits[1024]   = 42.0f;
+    h_logits[75000]  = 42.0f;
+    h_logits[151664] = 42.0f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(ArgMaxSingleRow(d_logits.data(), kVocabSize, z_out.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_EQ(z_out[0], 137) << "Must deterministically select the lowest token index on exact tie";
+}
+
+TEST_F(VerificationKernelsTest, ArgMaxRowsKernel_ScalarTailBoundaryAt151664) {
+    // 151665 = 37916 * 4 + 1, so index 151664 is handled by the scalar tail loop after float4 loads
+    constexpr int32_t kVocabSize = 151665;
+    std::vector<float> h_logits(kVocabSize, -5.0f);
+    h_logits[151664] = 100.0f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(ArgMaxSingleRow(d_logits.data(), kVocabSize, z_out.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_EQ(z_out[0], 151664);
+}
+
+TEST_F(VerificationKernelsTest, ArgMaxAndPrepareDraft_FusesWinnerAndNextStepInputs) {
+    constexpr int32_t kVocabSize = 4096;
+    std::vector<float> h_logits(kVocabSize, -1.0f);
+    h_logits[2047] = 88.0f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, 0, *stream_));
+
+    cuda::Block<int32_t> d_in, d_pos, d_last, d_seq, d_ctx;
+    ASSERT_CUDA_SUCCESS(d_in.resize_fill(1, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos.resize_fill(1, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_last.resize_fill(1, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_seq.resize_fill(1, 0, *stream_));
+    ASSERT_CUDA_SUCCESS(d_ctx.resize_fill(1, 0, *stream_));
+
+    ASSERT_CUDA_SUCCESS(ArgMaxAndPrepareDraft(
+        d_logits.data(), kVocabSize, z_out.data(),
+        /*next_past_kv_len=*/55, /*next_total_seq_len=*/56, /*next_ctx_len=*/33,
+        d_in.data(), d_pos.data(), d_last.data(), d_seq.data(), d_ctx.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_EQ(z_out[0], 2047);
+    std::vector<int32_t> h_in, h_pos, h_last, h_seq, h_ctx;
+    ASSERT_CUDA_SUCCESS(d_in.to_vector(h_in, *stream_));
+    ASSERT_CUDA_SUCCESS(d_pos.to_vector(h_pos, *stream_));
+    ASSERT_CUDA_SUCCESS(d_last.to_vector(h_last, *stream_));
+    ASSERT_CUDA_SUCCESS(d_seq.to_vector(h_seq, *stream_));
+    ASSERT_CUDA_SUCCESS(d_ctx.to_vector(h_ctx, *stream_));
+
+    EXPECT_EQ(h_in[0], 2047);
+    EXPECT_EQ(h_pos[0], 55);
+    EXPECT_EQ(h_last[0], 1);
+    EXPECT_EQ(h_seq[0], 56);
+    EXPECT_EQ(h_ctx[0], 33);
+}
+
+TEST_F(VerificationKernelsTest, VerifySpeculativeStep_MasksPaddedVocabUpTo152064) {
+    // Discovery #8: 0.5B/3B pad logits to 151,936; 7B pads logits to 152,064, while active vocab is 151,665.
+    constexpr int32_t kVocabActive = 151665;
+    for (int32_t vocab_padded : {151936, 152064}) {
+        constexpr int32_t kCurK = 2;
+        const int32_t num_rows = kCurK + 1;
+
+        std::vector<float> h_logits(static_cast<size_t>(num_rows) * vocab_padded, -20.0f);
+        for (int32_t r = 0; r < num_rows; ++r) {
+            float* row = h_logits.data() + static_cast<size_t>(r) * vocab_padded;
+            // Valid winning token inside active vocabulary [0 .. 151664]
+            row[1000 + r] = 15.0f;
+
+            // Poison all padded columns [151665 .. vocab_padded - 1] with huge logits (9999.0f)
+            for (int32_t col = kVocabActive; col < vocab_padded; ++col) {
+                row[col] = 9999.0f;
+            }
+        }
+
+        cuda::Block<float> d_logits;
+        ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+        cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_proposals;
+        ASSERT_CUDA_SUCCESS(z_proposals.assign({1000, 1001}, *stream_));
+
+        cuda::Block<int32_t> d_scratch;
+        ASSERT_CUDA_SUCCESS(d_scratch.resize_fill(num_rows, 0, *stream_));
+
+        cuda::Block<uint8_t, cuda::MemoryType::ZeroCopy> z_res_raw;
+        ASSERT_CUDA_SUCCESS(z_res_raw.resize_fill(sizeof(SpeculativeVerifyResult), 0, *stream_));
+        auto* res_ptr = reinterpret_cast<SpeculativeVerifyResult*>(z_res_raw.data());
+
+        ASSERT_CUDA_SUCCESS(VerifySpeculativeStep(
+            d_logits.data(), kVocabActive, vocab_padded,
+            z_proposals.data(), kCurK, d_scratch.data(), res_ptr, *stream_));
+        ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+        EXPECT_EQ(res_ptr->n_accepted, 2) << "Failed for vocab_padded=" << vocab_padded;
+        EXPECT_EQ(res_ptr->accepted_tokens[0], 1000);
+        EXPECT_EQ(res_ptr->accepted_tokens[1], 1001);
+        EXPECT_EQ(res_ptr->next_bonus_token, 1002);
+    }
+}
+
+// ============================================================================
+// 3. Warp-Ballot Verification Across 0 .. K Matches
+// ============================================================================
+
+TEST_F(VerificationKernelsTest, VerifyDraftTokensKernel_WarpBallotAcrossAllMatchLengths) {
+    constexpr int32_t kVocabActive = 2048;
+    constexpr int32_t kVocabPadded = 2048;
+    constexpr int32_t kCurK = 6;
+    const int32_t num_rows = kCurK + 1;
+
+    // Ground-truth Target greedy choices for rows [0 .. 6]
+    const std::vector<int32_t> target_greedy = {10, 20, 30, 40, 50, 60, 70};
+
+    std::vector<float> h_logits(static_cast<size_t>(num_rows) * kVocabPadded, -1.0f);
+    for (int32_t r = 0; r < num_rows; ++r) {
+        h_logits[static_cast<size_t>(r) * kVocabPadded + target_greedy[r]] = 50.0f;
+    }
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t> d_scratch;
+    ASSERT_CUDA_SUCCESS(d_scratch.resize_fill(num_rows, 0, *stream_));
+
+    cuda::Block<uint8_t, cuda::MemoryType::ZeroCopy> z_res_raw;
+    ASSERT_CUDA_SUCCESS(z_res_raw.resize_fill(sizeof(SpeculativeVerifyResult), 0, *stream_));
+    auto* res_ptr = reinterpret_cast<SpeculativeVerifyResult*>(z_res_raw.data());
+
+    // Test every possible acceptance length expected_accepted in [0 .. kCurK]
+    for (int32_t expected_accepted = 0; expected_accepted <= kCurK; ++expected_accepted) {
+        std::vector<int32_t> proposals(kCurK);
+        for (int32_t d = 0; d < kCurK; ++d) {
+            // Match up to expected_accepted - 1, then inject mismatch at d == expected_accepted
+            proposals[d] = (d < expected_accepted) ? target_greedy[d] : 999;
+        }
+
+        cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_proposals;
+        ASSERT_CUDA_SUCCESS(z_proposals.assign(proposals, *stream_));
+
+        ASSERT_CUDA_SUCCESS(VerifySpeculativeStep(
+            d_logits.data(), kVocabActive, kVocabPadded,
+            z_proposals.data(), kCurK, d_scratch.data(), res_ptr, *stream_));
+        ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+        EXPECT_EQ(res_ptr->n_accepted, expected_accepted);
+        EXPECT_EQ(res_ptr->next_bonus_token, target_greedy[expected_accepted]);
+        for (int32_t d = 0; d < expected_accepted; ++d) {
+            EXPECT_EQ(res_ptr->accepted_tokens[d], target_greedy[d]);
+        }
+        EXPECT_EQ(res_ptr->accepted_tokens[expected_accepted], target_greedy[expected_accepted]);
+    }
+}
+
+TEST_F(VerificationKernelsTest, VerifySpeculativeStep_RejectsInvalidCurK) {
+    cuda::CudaError err_zero = VerifySpeculativeStep(nullptr, 151665, 151936, nullptr, 0, nullptr, nullptr, *stream_);
+    EXPECT_TRUE(cuda::CudaError::IsFailure(err_zero));
+
+    cuda::CudaError err_over = VerifySpeculativeStep(
+        nullptr, 151665, 151936, nullptr, kMaxSpeculativeDraftLen + 1, nullptr, nullptr, *stream_);
+    EXPECT_TRUE(cuda::CudaError::IsFailure(err_over));
+}
+
+// Verifies pure-GPU Paged KV Cache block offset initialization (replaces raw H2D cudaMemcpy)
+TEST_F(VerificationKernelsTest, InitKvCacheBlockOffsets_PopulatesKAndVStridesOnGpu) {
+    constexpr int32_t kActiveBlocks = 4;
+    constexpr int32_t kMaxBlocksPerSeq = 8;
+    constexpr int32_t kNumLayers = 28;
+
+    cuda::Block<int32_t> d_offsets;
+    ASSERT_CUDA_SUCCESS(d_offsets.resize_fill(2 * kMaxBlocksPerSeq, 0, *stream_));
+
+    ASSERT_CUDA_SUCCESS(InitKvCacheBlockOffsets(
+        d_offsets.data(), kActiveBlocks, kMaxBlocksPerSeq, kNumLayers, *stream_));
+
+    std::vector<int32_t> h_offsets;
+    ASSERT_CUDA_SUCCESS(d_offsets.to_vector(h_offsets, *stream_));
+
+    for (int32_t b = 0; b < kActiveBlocks; ++b) {
+        EXPECT_EQ(h_offsets[b], 2 * b * kNumLayers);
+        EXPECT_EQ(h_offsets[kMaxBlocksPerSeq + b], 2 * b * kNumLayers + 1);
+    }
+    for (int32_t b = kActiveBlocks; b < kMaxBlocksPerSeq; ++b) {
+        EXPECT_EQ(h_offsets[b], 0);
+        EXPECT_EQ(h_offsets[kMaxBlocksPerSeq + b], 0);
+    }
+}
+
+} // namespace mespdec

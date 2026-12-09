@@ -1,0 +1,11 @@
+build/
+tmp/
+temp/
+.aider*
+*.user
+*.onnx
+*.engine
+*.safetensors
+*.cache
+test_temp_*/
+output/
