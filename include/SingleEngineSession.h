@@ -51,6 +51,8 @@ public:
 
     SingleEngineSession(const SingleEngineSession&) = delete;
     SingleEngineSession& operator=(const SingleEngineSession&) = delete;
+    SingleEngineSession(SingleEngineSession&&) = delete;
+    SingleEngineSession& operator=(SingleEngineSession&&) = delete;
 
     // Static config parser exposed for direct unit testing across TRT-LLM 0.12 / 1.2 JSON formats
     static EngineModelConfig ParseConfigJson(const std::filesystem::path& config_path);
@@ -106,10 +108,33 @@ public:
     // by EnqueueArgMaxAndPrepareNextDraft.
     cuda::CudaError ForwardPreparedDraftStep(int32_t past_kv_len);
 
+    // Enqueues GPU stochastic sampling writing the selected token ID directly into d_out_token
+    // without calling cudaStreamSynchronize.
+    cuda::CudaError EnqueueSampleToDevice(int32_t logit_row,
+                                          int32_t* d_out_token,
+                                          const SamplingParams& sampling,
+                                          uint64_t step_counter = 0,
+                                          float* out_probs = nullptr);
+
     // Synchronous greedy argmax returning the selected token on the CPU
     cuda::CudaError ArgMaxToken(int32_t logit_row,
                                 int32_t& out_token,
                                 bool use_gpu = false);
+
+    // Explicit stochastic token selection (CPU D2H + softmax/discrete_distribution,
+    // or GPU Philox4x32 softmax/CDF + sync). Does not delegate to ArgMaxToken.
+    cuda::CudaError SampleToken(int32_t logit_row,
+                                int32_t& out_token,
+                                bool use_gpu,
+                                const SamplingParams& sampling,
+                                uint64_t step_counter = 0);
+
+    // Unified dispatcher: uses ArgMaxToken when sampling.IsGreedy(), else SampleToken.
+    cuda::CudaError GetToken(int32_t logit_row,
+                             int32_t& out_token,
+                             bool use_gpu = false,
+                             const SamplingParams& sampling = {},
+                             uint64_t step_counter = 0);
 
     const float* GetDeviceLogitsPtr() const noexcept { return d_logits_.data(); }
     const EngineModelConfig& GetConfig() const noexcept { return cfg_; }
@@ -142,6 +167,9 @@ private:
 
     std::unique_ptr<nvinfer1::ICudaEngine> engine_;
     std::unique_ptr<nvinfer1::IExecutionContext> context_;
+
+    std::vector<double> h_probs_scratch_;
+    std::vector<float>  h_logits_scratch_;
 
     // --- Contiguous Paged KV Cache Pool in VRAM (FP16 stored as uint16_t) ---
     cuda::Block<uint16_t> d_kv_cache_pool_;

@@ -19,7 +19,9 @@ namespace mespdec {
 class SpeculativeEngine {
 public:
     SpeculativeEngine() = default;
-    ~SpeculativeEngine() = default;
+    SpeculativeEngine(const SpeculativeEngine&) = delete;
+    SpeculativeEngine& operator=(const SpeculativeEngine&) = delete;
+    ~SpeculativeEngine();
 
     // Loads TensorRT-LLM plugins, deserializes requested engine(s), and allocates
     // a single shared execution context scratchpad in VRAM.
@@ -33,14 +35,16 @@ public:
                                  int32_t max_new_tokens,
                                  GenerationResult& result,
                                  bool stop_on_eos = false,
-                                 bool use_gpu_verify = false);
+                                 bool use_gpu_verify = false,
+                                 const SamplingParams& sampling = {});
 
     // Mode 2: Run only the Main/Target engine (3B INT8-WO)
     cuda::CudaError RunTargetOnly(const std::vector<int32_t>& prompt_tokens,
                                   int32_t max_new_tokens,
                                   GenerationResult& result,
                                   bool stop_on_eos = false,
-                                  bool use_gpu_verify = false);
+                                  bool use_gpu_verify = false,
+                                  const SamplingParams& sampling = {});
 
     // Mode 3: Run Main/Target engine with Speculative Decoding using Draft engine + optional CPU N-Gram Pre-Drafter
     cuda::CudaError RunSpeculative(const std::vector<int32_t>& prompt_tokens,
@@ -49,7 +53,8 @@ public:
                                    GenerationResult& result,
                                    bool stop_on_eos = false,
                                    bool use_gpu_verify = false,
-                                   const NGramConfig& ngram_cfg = NGramConfig{});
+                                   const NGramConfig& ngram_cfg = NGramConfig{},
+                                   const SamplingParams& sampling = {});
 
     // Single source of truth accessor for the runtime CUDA stream
     cudaStream_t GetStream() const noexcept {
@@ -64,12 +69,15 @@ private:
                                       int32_t max_new_tokens,
                                       GenerationResult& result,
                                       bool stop_on_eos = false,
-                                      bool use_gpu_verify = false);
+                                      bool use_gpu_verify = false,
+                                      const SamplingParams& sampling = {});
 
     TrtLogger logger_;
     void* plugin_lib_handle_ = nullptr;
     std::unique_ptr<nvinfer1::IRuntime> runtime_;
     std::unique_ptr<cuda::CudaStream> stream_;
+
+    uint64_t rng_step_counter_ = 0;
 
     // Shared execution context scratchpad used by both Draft and Target engines
     cuda::Block<uint8_t, cuda::MemoryType::Device> d_shared_workspace_;

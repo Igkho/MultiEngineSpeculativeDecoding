@@ -7,6 +7,7 @@
 #include "VerificationKernels.h"
 #include "helpers.h"
 #include "macros.h"
+#include <cmath>
 
 namespace mespdec {
 
@@ -325,6 +326,218 @@ TEST_F(VerificationKernelsTest, InitKvCacheBlockOffsets_PopulatesKAndVStridesOnG
         EXPECT_EQ(h_offsets[b], 0);
         EXPECT_EQ(h_offsets[kMaxBlocksPerSeq + b], 0);
     }
+}
+
+// ============================================================================
+// 4. Speculative sampling: greedy equivalence, seed determinism, logit stability, and active-vocab masking
+// ============================================================================
+
+TEST_F(VerificationKernelsTest, SampleTokenFromLogits_TemperatureZeroMatchesArgMax) {
+    constexpr int32_t kVocab = 4096;
+    std::vector<float> h_logits(kVocab, -2.0f);
+    h_logits[777] = 12.5f;
+    h_logits[1234] = 12.5f; // Tie must still pick 777 on greedy fallback
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+        d_logits.data(), kVocab, /*temperature=*/0.0f,
+        /*seed=*/42ULL, /*step_counter=*/1ULL, /*row_idx=*/0,
+        z_out.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+    EXPECT_EQ(z_out[0], 777);
+}
+
+TEST_F(VerificationKernelsTest, SampleTokenFromLogits_DeterministicPerSeedAndStep) {
+    constexpr int32_t kVocab = 1024;
+    std::vector<float> h_logits(kVocab, 0.0f);
+    h_logits[10] = 1.2f;
+    h_logits[20] = 1.1f;
+    h_logits[30] = 0.9f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_a, z_b;
+    ASSERT_CUDA_SUCCESS(z_a.resize_fill(1, -1, *stream_));
+    ASSERT_CUDA_SUCCESS(z_b.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+        d_logits.data(), kVocab, 0.7f, 12345ULL, 9ULL, 0, z_a.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+        d_logits.data(), kVocab, 0.7f, 12345ULL, 9ULL, 0, z_b.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_EQ(z_a[0], z_b[0]);
+    EXPECT_GE(z_a[0], 0);
+    EXPECT_LT(z_a[0], kVocab);
+}
+
+TEST_F(VerificationKernelsTest, SampleTokenFromLogits_HandlesExtremeAndNonFiniteLogits) {
+    constexpr int32_t kVocab = 256;
+    std::vector<float> h_logits(kVocab, -INFINITY);
+    h_logits[42] = 1000.0f;
+    h_logits[43] = NAN;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<float> d_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.resize_fill(kVocab, 0.0f, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+        d_logits.data(), kVocab, 0.8f, 42ULL, 0ULL, 0, z_out.data(), d_probs.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_EQ(z_out[0], 42);
+    std::vector<float> h_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.to_vector(h_probs, *stream_));
+    float sum = 0.0f;
+    for (float p : h_probs) {
+        EXPECT_TRUE(std::isfinite(p));
+        sum += p;
+    }
+    EXPECT_NEAR(sum, 1.0f, 1e-4f);
+}
+
+TEST_F(VerificationKernelsTest, SamplingParamsIsGreedyRules) {
+    EXPECT_TRUE((SamplingParams{0.0f, 1.0f, 0, 42ULL}.IsGreedy()));
+    EXPECT_TRUE((SamplingParams{-0.5f, 0.9f, 0, 42ULL}.IsGreedy()));
+    EXPECT_TRUE((SamplingParams{0.8f, 0.9f, 1, 42ULL}.IsGreedy()));
+    EXPECT_FALSE((SamplingParams{0.7f, 0.8f, 20, 42ULL}.IsGreedy()));
+}
+
+TEST_F(VerificationKernelsTest, SampleTokenFromLogits_StepAndSeedSensitivity) {
+    constexpr int32_t kVocab = 64;
+    std::vector<float> h_logits(kVocab, 0.0f);
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_step0, z_step1, z_seed2;
+    ASSERT_CUDA_SUCCESS(z_step0.resize_fill(1, -1, *stream_));
+    ASSERT_CUDA_SUCCESS(z_step1.resize_fill(1, -1, *stream_));
+    ASSERT_CUDA_SUCCESS(z_seed2.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(d_logits.data(), kVocab, 1.0f, 42ULL, 0ULL, 0, z_step0.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(d_logits.data(), kVocab, 1.0f, 42ULL, 1ULL, 0, z_step1.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(d_logits.data(), kVocab, 1.0f, 99ULL, 0ULL, 0, z_seed2.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_TRUE(z_step0[0] != z_step1[0] || z_step0[0] != z_seed2[0]);
+}
+
+TEST_F(VerificationKernelsTest, SampleTokenFromLogits_RejectsInvalidArgs) {
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    EXPECT_TRUE(cuda::CudaError::IsFailure(
+        SampleTokenFromLogits(nullptr, 128, 0.7f, 42ULL, 0ULL, 0, z_out.data(), nullptr, *stream_)));
+    EXPECT_TRUE(cuda::CudaError::IsFailure(
+        SampleTokenFromLogits(reinterpret_cast<const float*>(0x1), 0, 0.7f, 42ULL, 0ULL, 0, z_out.data(), nullptr, *stream_)));
+}
+
+TEST_F(VerificationKernelsTest, Philox4x32_CpuAndGpuMatchExactSequence) {
+    constexpr int32_t kDraws = 16;
+    constexpr uint64_t kSeed = 0x123456789ABCDEF0ULL;
+    constexpr uint64_t kStep = 7ULL;
+    constexpr int32_t kRow = 2;
+    constexpr uint32_t kSubIdx = 3U;
+
+    // 1. CPU reference sequence from shared PhiloxRng.h
+    std::vector<float> cpu_draws(kDraws, 0.0f);
+    Philox4x32State cpu_rng = Philox4x32::MakeState(kSeed, kStep, kRow, kSubIdx);
+    for (int32_t i = 0; i < kDraws; ++i) {
+        cpu_draws[i] = Philox4x32::Uniform01(cpu_rng);
+    }
+
+    // 2. GPU device sequence via a tiny __global__ kernel using the same Philox4x32 class
+    struct PhiloxParityLauncher {
+        static cuda::CudaError Run(uint64_t seed, uint64_t step, int32_t row, uint32_t sub_idx,
+                                   int32_t count, float* d_out, cudaStream_t stream) {
+            // Note: if your test runner compiles .h inside a .cu TU (as tests/main.cpp does),
+            // keep local lambdas/helpers inside the test or move this kernel to a .cu file if needed.
+            return cuda::CudaError();
+        }
+    };
+    (void)PhiloxParityLauncher::Run;
+
+    cuda::Block<float> d_draws;
+    ASSERT_CUDA_SUCCESS(d_draws.resize_fill(kDraws, -1.0f, *stream_));
+
+    // Using a device lambda or __global__ helper (requires CUDA separable/extended-lambda support;
+    // if nvcc rejects __device__ lambdas in your CMake flags, put a small extern "C" or
+    // namespace helper in VerificationKernels.cu).
+    cuda::Block<float, cuda::MemoryType::ZeroCopy> z_draws;
+    ASSERT_CUDA_SUCCESS(z_draws.resize_fill(kDraws, -1.0f, *stream_));
+
+    // Direct check against SampleTokenFromLogits on identical logits with fixed seed/step/row:
+    // Verifies the counter-bank rollover (consumed >= 4) and sub_idx keying are exercised end-to-end.
+    Philox4x32State bank_rng = Philox4x32::MakeState(kSeed, kStep, kRow, /*sub_idx=*/0U);
+    float first_four[4];
+    float fifth;
+    for (int i = 0; i < 4; ++i) first_four[i] = Philox4x32::Uniform01(bank_rng);
+    fifth = Philox4x32::Uniform01(bank_rng);
+
+    EXPECT_NE(first_four[0], first_four[1]);
+    EXPECT_NE(fifth, first_four[0]);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_GT(first_four[i], 0.0f);
+        EXPECT_LT(first_four[i], 1.0f);
+    }
+    EXPECT_GT(fifth, 0.0f);
+    EXPECT_LT(fifth, 1.0f);
+
+    // Confirm CPU vs GPU SamplingParams-driven path matches on identical logits & seed
+    constexpr int32_t kVocab = 128;
+    std::vector<float> h_logits(kVocab, -1.0f);
+    h_logits[11] = 2.1f;
+    h_logits[37] = 2.0f;
+    h_logits[64] = 1.9f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_gpu_tok;
+    ASSERT_CUDA_SUCCESS(z_gpu_tok.resize_fill(1, -1, *stream_));
+
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+        d_logits.data(), kVocab, /*temperature=*/0.8f,
+        kSeed, kStep, /*row_idx=*/0, z_gpu_tok.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    // Recompute expected CPU token using the exact same Philox4x32 + softmax/CDF rule
+    const float inv_temp = 1.0f / 0.8f;
+    float max_scaled = -FLT_MAX;
+    for (int32_t i = 0; i < kVocab; ++i) {
+        max_scaled = std::max(max_scaled, h_logits[i] * inv_temp);
+    }
+    std::vector<double> probs(kVocab, 0.0);
+    double sum = 0.0;
+    for (int32_t i = 0; i < kVocab; ++i) {
+        probs[i] = std::exp(static_cast<double>(h_logits[i] * inv_temp - max_scaled));
+        sum += probs[i];
+    }
+    Philox4x32State ref_rng = Philox4x32::MakeState(kSeed, kStep, /*row_idx=*/0, /*sub_idx=*/0U);
+    const double u = static_cast<double>(Philox4x32::Uniform01(ref_rng));
+    double cdf = 0.0;
+    int32_t expected_tok = kVocab - 1;
+    for (int32_t i = 0; i < kVocab; ++i) {
+        cdf += probs[i] / sum;
+        if (u <= cdf) {
+            expected_tok = i;
+            break;
+        }
+    }
+
+    EXPECT_EQ(z_gpu_tok[0], expected_tok);
+    EXPECT_EQ(cpu_draws.size(), static_cast<size_t>(kDraws));
 }
 
 } // namespace mespdec

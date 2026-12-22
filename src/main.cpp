@@ -72,6 +72,23 @@ int main(int argc, char** argv) {
     app.add_option("--ngram-max", ngramCfg.max_ngram, "Maximum N-gram suffix match length")
         ->default_val(4);
 
+    SamplingParams sampling{};
+    app.add_option("--temperature", sampling.temperature,
+                   "Sampling temperature (<= 0 for greedy ArgMax)")
+        ->default_val(0.0f)
+        ->check(CLI::NonNegativeNumber);
+    app.add_option("--top-p", sampling.top_p,
+                   "Nucleus sampling probability threshold in (0, 1]")
+        ->default_val(1.0f)
+        ->check(CLI::Range(1e-6f, 1.0f));
+    app.add_option("--top-k", sampling.top_k,
+                   "Top-K vocabulary truncation (0 disables, 1 forces greedy)")
+        ->default_val(0)
+        ->check(CLI::NonNegativeNumber);
+    app.add_option("--seed", sampling.seed,
+                   "Deterministic Philox4x32 RNG seed for GPU sampling")
+        ->default_val(42ULL);
+
     CLI11_PARSE(app, argc, argv);
 
     fs::create_directories(outputPath);
@@ -106,14 +123,14 @@ int main(int argc, char** argv) {
     if (mode == "draft" || mode == "all") {
         GenerationResult res;
         CUDA_CALL(spec_engine.RunDraftOnly(prompt_tokens, maxOutputLen,
-                                           res, stopOnEos, useGpuVerify));
+                                           res, stopOnEos, useGpuVerify, sampling));
         save_and_print("1_draft_only", res);
     }
 
     if (mode == "target" || mode == "all") {
         GenerationResult res;
         CUDA_CALL(spec_engine.RunTargetOnly(prompt_tokens, maxOutputLen,
-                                            res, stopOnEos, useGpuVerify));
+                                            res, stopOnEos, useGpuVerify, sampling));
         target_baseline_tok_s = res.tokens_per_sec;
         save_and_print("2_target_only", res);
     }
@@ -121,7 +138,7 @@ int main(int argc, char** argv) {
     if (mode == "spec" || mode == "all") {
         GenerationResult res;
         CUDA_CALL(spec_engine.RunSpeculative(prompt_tokens, maxOutputLen, draftK,
-                                             res, stopOnEos, useGpuVerify, ngramCfg));
+                                             res, stopOnEos, useGpuVerify, ngramCfg, sampling));
         if (target_baseline_tok_s > 0.0) {
             std::cout << "[Comparison] Speculative vs Target-Only Speedup: "
                       << (res.tokens_per_sec / target_baseline_tok_s) << "x\n";

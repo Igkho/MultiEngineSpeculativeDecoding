@@ -2,13 +2,26 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
-
+#include "PhiloxRng.h"
 #include "helpers.h"
 
 namespace mespdec {
 
 // Maximum supported draft tokens per step for constant-memory parameter packs
 static constexpr int32_t kMaxSpeculativeDraftLen = 15;
+
+// Unified sampling configuration for greedy and stochastic GPU decoding.
+// When IsGreedy() is true, callers keep the legacy ArgMax fast path bit-exact.
+struct SamplingParams {
+    float temperature = 0.0f; // <= 0.0f selects greedy ArgMax
+    float top_p = 1.0f;       // Reserved for Phase 2 nucleus truncation; validated in CLI
+    int32_t top_k = 0;        // 1 selects greedy ArgMax; >1 reserved for Phase 2
+    uint64_t seed = 42;       // Deterministic Philox4x32 RNG seed
+
+    bool IsGreedy() const noexcept {
+        return temperature <= 0.0f || top_k == 1;
+    }
+};
 
 // Small parameter pack passed by value to the GPU input-preparation kernel.
 // Resides in the GPU constant parameter bank, eliminating 5 separate H2D memcpy + stream syncs.
@@ -73,6 +86,19 @@ cuda::CudaError ArgMaxSingleRow(const float* d_logits_row,
                                 int32_t vocab_size,
                                 int32_t* out_token_ptr,
                                 cudaStream_t stream);
+
+// Phase 1 stochastic sampler: applies temperature scaling + softmax over active vocab
+// [0 .. vocab_size - 1] (ignoring padded columns) and samples 1 token using stateless
+// Philox4x32-10 + warp-scan CDF. If out_probs is non-null, writes normalized probabilities.
+cuda::CudaError SampleTokenFromLogits(const float* d_logits_row,
+                                      int32_t vocab_size,
+                                      float temperature,
+                                      uint64_t seed,
+                                      uint64_t step_counter,
+                                      int32_t row_idx,
+                                      int32_t* out_token_ptr,
+                                      float* out_probs,
+                                      cudaStream_t stream);
 
 // Fused kernel: performs ArgMaxSingleRow for Draft step d AND simultaneously populates
 // the 5 device input tensors for Draft step d + 1 in a single kernel launch.

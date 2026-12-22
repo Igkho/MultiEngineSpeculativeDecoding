@@ -21,6 +21,17 @@ inline bool IsEosToken(int32_t token_id) noexcept {
 // SpeculativeEngine Implementation
 // ============================================================================
 
+SpeculativeEngine::~SpeculativeEngine() {
+    draft_session_.reset();
+    target_session_.reset();
+    runtime_.reset();
+    stream_.reset();
+    if (plugin_lib_handle_) {
+        dlclose(plugin_lib_handle_);
+        plugin_lib_handle_ = nullptr;
+    }
+}
+
 CudaError SpeculativeEngine::LoadTrtLlmPluginLibrary(const std::string& plugin_so_path) {
     initLibNvInferPlugins(&logger_, "");
 
@@ -117,7 +128,9 @@ CudaError SpeculativeEngine::RunAutoregressive(SingleEngineSession& session,
                                                int32_t max_new_tokens,
                                                GenerationResult& result,
                                                bool stop_on_eos,
-                                               bool use_gpu_verify) {
+                                               bool use_gpu_verify,
+                                               const SamplingParams& sampling) {
+    rng_step_counter_ = 0;
     result = GenerationResult{};
     result.mode_label = label;
     result.used_gpu_verify = use_gpu_verify;
@@ -140,7 +153,7 @@ CudaError SpeculativeEngine::RunAutoregressive(SingleEngineSession& session,
 
     int32_t next_token = 0;
     stage_sw.Start();
-    CUDA_TRY(session.ArgMaxToken(0, next_token, use_gpu_verify));
+    CUDA_TRY(session.GetToken(0, next_token, use_gpu_verify, sampling, rng_step_counter_++));
     result.sample_d2h_ms += stage_sw.StopMs();
     result.output_tokens.push_back(next_token);
     result.total_steps = 1;
@@ -157,7 +170,12 @@ CudaError SpeculativeEngine::RunAutoregressive(SingleEngineSession& session,
             CUDA_TRY(target_fwd_timer_.Stop(*stream_));
 
             CUDA_TRY(verify_timer_.Start(*stream_));
-            CUDA_TRY(session.EnqueueArgMaxToDevice(0, z_draft_proposals_.data()));
+            if (sampling.IsGreedy()) {
+                CUDA_TRY(session.EnqueueArgMaxToDevice(0, z_draft_proposals_.data()));
+            } else {
+                CUDA_TRY(session.EnqueueSampleToDevice(0, z_draft_proposals_.data(),
+                                                       sampling, rng_step_counter_++));
+            }
             CUDA_TRY(verify_timer_.Stop(*stream_));
 
             CUDA_TRY(cudaStreamSynchronize(*stream_));
@@ -186,7 +204,7 @@ CudaError SpeculativeEngine::RunAutoregressive(SingleEngineSession& session,
             }
 
             stage_sw.Start();
-            CUDA_TRY(session.ArgMaxToken(0, next_token, false));
+            CUDA_TRY(session.GetToken(0, next_token, /*use_gpu=*/false, sampling, rng_step_counter_++));
             result.sample_d2h_ms += stage_sw.StopMs();
         }
 
@@ -217,26 +235,30 @@ CudaError SpeculativeEngine::RunDraftOnly(const std::vector<int32_t>& prompt_tok
                                           int32_t max_new_tokens,
                                           GenerationResult& result,
                                           bool stop_on_eos,
-                                          bool use_gpu_verify) {
+                                          bool use_gpu_verify,
+                                          const SamplingParams& sampling) {
     if (!draft_session_) {
         CUDA_GENERAL_ERROR("Draft session is not initialized");
     }
     const std::string label = "DRAFT-ONLY (" + draft_session_->GetModelName() + ")";
     return RunAutoregressive(*draft_session_, label,
-                             prompt_tokens, max_new_tokens, result, stop_on_eos, use_gpu_verify);
+                             prompt_tokens, max_new_tokens, result, stop_on_eos,
+                             use_gpu_verify, sampling);
 }
 
 CudaError SpeculativeEngine::RunTargetOnly(const std::vector<int32_t>& prompt_tokens,
                                            int32_t max_new_tokens,
                                            GenerationResult& result,
                                            bool stop_on_eos,
-                                           bool use_gpu_verify) {
+                                           bool use_gpu_verify,
+                                           const SamplingParams& sampling) {
     if (!target_session_) {
         CUDA_GENERAL_ERROR("Target session is not initialized");
     }
     const std::string label = "TARGET-ONLY (" + target_session_->GetModelName() + ")";
     return RunAutoregressive(*target_session_, label,
-                             prompt_tokens, max_new_tokens, result, stop_on_eos, use_gpu_verify);
+                             prompt_tokens, max_new_tokens, result, stop_on_eos,
+                             use_gpu_verify, sampling);
 }
 
 CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_tokens,
@@ -245,7 +267,12 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
                                             GenerationResult& result,
                                             bool stop_on_eos,
                                             bool use_gpu_verify,
-                                            const NGramConfig& ngram_cfg) {
+                                            const NGramConfig& ngram_cfg,
+                                            const SamplingParams& sampling) {
+    if (!sampling.IsGreedy()) {
+        CUDA_GENERAL_ERROR("Stochastic speculative rejection sampling is planned for Phase 3; "
+                           "use --mode draft or --mode target with --temperature > 0 in Phase 1.");
+    }
     if (!draft_session_ || !target_session_) {
         CUDA_GENERAL_ERROR("Both Draft and Target sessions must be initialized for Speculative mode");
     }

@@ -322,4 +322,5 @@ template class Block<int64_t, MemoryType::Pinned>;
 template class Block<uint8_t, MemoryType::ZeroCopy>;
 template class Block<int32_t, MemoryType::ZeroCopy>;
 template class Block<int64_t, MemoryType::ZeroCopy>;
+template class Block<float, MemoryType::ZeroCopy>;
 } // namespace cuda

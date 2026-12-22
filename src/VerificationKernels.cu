@@ -31,6 +31,134 @@ __device__ __forceinline__ void WarpReduceArgMax(float& val, int32_t& idx) {
     }
 }
 
+__device__ __forceinline__ float WarpReduceSum(float val) {
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset >= 1; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+    }
+    return val;
+}
+
+// Phase 1 stochastic sampler: temperature-scaled softmax + inverse-CDF sampling.
+// Uses a single block over active vocabulary [0 .. vocab_size - 1] with shared-memory
+// block reductions so no dynamic allocation is needed.
+__global__ void SampleFromLogitsKernel(const float* __restrict__ d_logits_row,
+                                       int32_t vocab_size,
+                                       float inv_temp,
+                                       uint64_t seed,
+                                       uint64_t step_counter,
+                                       int32_t row_idx,
+                                       int32_t* __restrict__ out_token_ptr,
+                                       float* __restrict__ out_probs) {
+    __shared__ float s_reduce[kMaxWarpsPerBlock];
+    __shared__ float s_scalar;
+    __shared__ int32_t s_chosen;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & (kWarpSize - 1);
+    const int32_t wid = tid >> 5;
+
+    // Pass 1: Max scaled logit over active vocab (handles -inf / NaN / extreme values safely)
+    float local_max = -FLT_MAX;
+    for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+        float v = d_logits_row[col];
+        if (!isfinite(v)) {
+            v = -FLT_MAX;
+        }
+        float scaled = v * inv_temp;
+        if (scaled > local_max) {
+            local_max = scaled;
+        }
+    }
+    int32_t dummy_idx = 0;
+    WarpReduceArgMax(local_max, dummy_idx);
+    if (lane == 0) {
+        s_reduce[wid] = local_max;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float m = (lane < kMaxWarpsPerBlock) ? s_reduce[lane] : -FLT_MAX;
+        int32_t d_idx = 0;
+        WarpReduceArgMax(m, d_idx);
+        if (lane == 0) {
+            s_scalar = m;
+        }
+    }
+    __syncthreads();
+    const float max_scaled = s_scalar;
+
+    // Pass 2: Sum of exp(scaled - max_scaled)
+    float local_sum = 0.0f;
+    for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+        float v = d_logits_row[col];
+        float scaled = isfinite(v) ? (v * inv_temp) : -FLT_MAX;
+        float e = expf(scaled - max_scaled);
+        local_sum += e;
+        if (out_probs != nullptr) {
+            out_probs[col] = e;
+        }
+    }
+    local_sum = WarpReduceSum(local_sum);
+    if (lane == 0) {
+        s_reduce[wid] = local_sum;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float sum = (lane < kMaxWarpsPerBlock) ? s_reduce[lane] : 0.0f;
+        sum = WarpReduceSum(sum);
+        if (lane == 0) {
+            s_scalar = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+        }
+    }
+    __syncthreads();
+    const float inv_sum = s_scalar;
+
+    // Normalize out_probs if requested
+    if (out_probs != nullptr) {
+        for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+            out_probs[col] *= inv_sum;
+        }
+        __syncthreads();
+    }
+
+    // Pass 3: Deterministic inverse-CDF sampling via Philox4x32-10
+    if (tid == 0) {
+        Philox4x32State rng = Philox4x32::MakeState(seed, step_counter, row_idx, /*sub_idx=*/0U);
+        const float u = Philox4x32::Uniform01(rng);
+
+        if (inv_sum <= 0.0f) {
+            // Degenerate fallback: argmax over active vocab
+            float best = -FLT_MAX;
+            int32_t best_idx = 0;
+            for (int32_t col = 0; col < vocab_size; ++col) {
+                float v = d_logits_row[col];
+                if (isfinite(v) && v > best) {
+                    best = v;
+                    best_idx = col;
+                }
+            }
+            s_chosen = best_idx;
+        } else {
+            float cdf = 0.0f;
+            int32_t chosen = vocab_size - 1;
+            for (int32_t col = 0; col < vocab_size; ++col) {
+                float p = (out_probs != nullptr)
+                              ? out_probs[col]
+                              : (expf((isfinite(d_logits_row[col]) ? d_logits_row[col] * inv_temp : -FLT_MAX) - max_scaled) * inv_sum);
+                cdf += p;
+                if (u <= cdf) {
+                    chosen = col;
+                    break;
+                }
+            }
+            s_chosen = chosen;
+        }
+        out_token_ptr[0] = s_chosen;
+    }
+}
+
 // Single-CTA kernel that populates all 5 device input tensors from constant memory
 __global__ void PrepareForwardTensorsKernel(ForwardInputPack pack,
                                             int32_t* __restrict__ d_input_ids,
@@ -325,6 +453,30 @@ CudaError ArgMaxSingleRow(const float* d_logits_row,
                           cudaStream_t stream) {
     ArgMaxRowsKernel<<<1, kArgMaxBlockThreads, 0, stream>>>(
         d_logits_row, vocab_size, vocab_size, out_token_ptr);
+    CUDA_CHECK_KERNEL(stream);
+    return CudaError();
+}
+
+CudaError SampleTokenFromLogits(const float* d_logits_row,
+                                int32_t vocab_size,
+                                float temperature,
+                                uint64_t seed,
+                                uint64_t step_counter,
+                                int32_t row_idx,
+                                int32_t* out_token_ptr,
+                                float* out_probs,
+                                cudaStream_t stream) {
+    if (d_logits_row == nullptr || out_token_ptr == nullptr || vocab_size <= 0) {
+        CUDA_GENERAL_ERROR("Invalid arguments in SampleTokenFromLogits");
+    }
+    if (temperature <= 0.0f) {
+        return ArgMaxSingleRow(d_logits_row, vocab_size, out_token_ptr, stream);
+    }
+
+    const float inv_temp = 1.0f / temperature;
+    SampleFromLogitsKernel<<<1, kArgMaxBlockThreads, 0, stream>>>(
+        d_logits_row, vocab_size, inv_temp, seed, step_counter, row_idx,
+        out_token_ptr, out_probs);
     CUDA_CHECK_KERNEL(stream);
     return CudaError();
 }

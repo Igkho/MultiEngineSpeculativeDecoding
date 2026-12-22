@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <nlohmann/json.hpp>
+#include <cmath>
+#include "PhiloxRng.h"
+#include <cfloat>
 
 using namespace cuda;
 
@@ -274,6 +277,9 @@ CudaError SingleEngineSession::Initialize(nvinfer1::IRuntime* runtime,
         cfg_.vocab_size_padded = static_cast<int32_t>(logits_dims.d[1]);
     }
     cfg_.vocab_size = std::min(cfg_.vocab_size, 151665);
+
+    h_probs_scratch_.resize(static_cast<size_t>(cfg_.vocab_size));
+    h_logits_scratch_.resize(static_cast<size_t>(cfg_.max_draft_len + 1) * cfg_.vocab_size_padded);
 
     std::cout << "[EngineInit] Loading " << engine_path.string() << "\n"
               << "             Layers=" << cfg_.num_layers
@@ -689,6 +695,120 @@ CudaError SingleEngineSession::ArgMaxToken(int32_t logit_row,
         out_token = static_cast<int32_t>(std::distance(row_begin, max_it));
     }
     return CudaError();
+}
+
+CudaError SingleEngineSession::EnqueueSampleToDevice(int32_t logit_row,
+                                                     int32_t* d_out_token,
+                                                     const SamplingParams& sampling,
+                                                     uint64_t step_counter,
+                                                     float* out_probs) {
+    if (logit_row < 0 || logit_row > cfg_.max_draft_len || cfg_.vocab_size <= 0) {
+        CUDA_GENERAL_ERROR("Invalid logit_row or vocab_size in EnqueueSampleToDevice");
+    }
+    const float* row_ptr = d_logits_.data() +
+                           static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
+    CUDA_TRY(SampleTokenFromLogits(row_ptr,
+                                   cfg_.vocab_size,
+                                   sampling.temperature,
+                                   sampling.seed,
+                                   step_counter,
+                                   logit_row,
+                                   d_out_token,
+                                   out_probs,
+                                   stream_));
+    return CudaError();
+}
+
+CudaError SingleEngineSession::SampleToken(int32_t logit_row,
+                                           int32_t& out_token,
+                                           bool use_gpu,
+                                           const SamplingParams& sampling,
+                                           uint64_t step_counter) {
+    if (sampling.temperature <= 0.0f) {
+        CUDA_GENERAL_ERROR("SampleToken requires temperature > 0.0f; use ArgMaxToken or GetToken");
+    }
+    if (logit_row < 0 || logit_row > cfg_.max_draft_len || cfg_.vocab_size <= 0) {
+        CUDA_GENERAL_ERROR("Invalid logit_row or vocab_size in SampleToken");
+    }
+    if (use_gpu) {
+        CUDA_TRY(EnqueueSampleToDevice(logit_row, z_argmax_token_.data(),
+                                       sampling, step_counter, nullptr));
+        CUDA_TRY(cudaStreamSynchronize(stream_));
+        out_token = z_argmax_token_[0];
+    } else {
+        CUDA_TRY(d_logits_.to_vector(h_logits_scratch_, stream_));
+
+        const size_t row_offset = static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
+        const size_t vocab_n = static_cast<size_t>(cfg_.vocab_size);
+        if (row_offset + vocab_n > h_logits_scratch_.size()) {
+            CUDA_GENERAL_ERROR("logit_row or vocab_size out of bounds in SampleToken");
+        }
+        if (h_probs_scratch_.size() < vocab_n) {
+            h_probs_scratch_.resize(vocab_n);
+        }
+
+        const float inv_temp = 1.0f / sampling.temperature;
+        const float* row = h_logits_scratch_.data() + row_offset;
+
+        float max_scaled = -FLT_MAX;
+        for (size_t i = 0; i < vocab_n; ++i) {
+            const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
+            const float scaled = v * inv_temp;
+            if (scaled > max_scaled) {
+                max_scaled = scaled;
+            }
+        }
+
+        double sum_exp = 0.0;
+        for (size_t i = 0; i < vocab_n; ++i) {
+            const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
+            const float scaled = v * inv_temp;
+            const double e = std::exp(static_cast<double>(scaled - max_scaled));
+            h_probs_scratch_[i] = e;
+            sum_exp += e;
+        }
+
+        if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) {
+            float best = -FLT_MAX;
+            int32_t best_idx = 0;
+            for (size_t i = 0; i < vocab_n; ++i) {
+                const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
+                if (v > best) {
+                    best = v;
+                    best_idx = static_cast<int32_t>(i);
+                }
+            }
+            out_token = best_idx;
+            return CudaError();
+        }
+
+        Philox4x32State rng = Philox4x32::MakeState(
+            sampling.seed, step_counter, logit_row, /*sub_idx=*/0U);
+        const double u = static_cast<double>(Philox4x32::Uniform01(rng));
+
+        double cdf = 0.0;
+        int32_t chosen = static_cast<int32_t>(vocab_n) - 1;
+        for (size_t i = 0; i < vocab_n; ++i) {
+            cdf += h_probs_scratch_[i] / sum_exp;
+            if (u <= cdf) {
+                chosen = static_cast<int32_t>(i);
+                break;
+            }
+        }
+        out_token = chosen;
+    }
+    return CudaError();
+}
+
+CudaError SingleEngineSession::GetToken(int32_t logit_row,
+                                        int32_t& out_token,
+                                        bool use_gpu,
+                                        const SamplingParams& sampling,
+                                        uint64_t step_counter) {
+    if (sampling.IsGreedy()) {
+        return ArgMaxToken(logit_row, out_token, use_gpu);
+    }
+    return SampleToken(logit_row, out_token, use_gpu, sampling, step_counter);
 }
 
 } // namespace mespdec
