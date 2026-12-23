@@ -12,6 +12,7 @@ static constexpr int32_t kMaxSpeculativeDraftLen = 15;
 
 // Unified sampling configuration for greedy and stochastic GPU decoding.
 // When IsGreedy() is true, callers keep the legacy ArgMax fast path bit-exact.
+// Filtering order (when stochastic): 1) top_k (if > 0), 2) top_p (if < 1.0f), then renormalize.
 struct SamplingParams {
     float temperature = 0.0f; // <= 0.0f selects greedy ArgMax
     float top_p = 1.0f;       // Reserved for Phase 2 nucleus truncation; validated in CLI
@@ -20,6 +21,10 @@ struct SamplingParams {
 
     bool IsGreedy() const noexcept {
         return temperature <= 0.0f || top_k == 1;
+    }
+
+    static SamplingParams Greedy(uint64_t seed = 42ULL) noexcept {
+        return SamplingParams{0.0f, 1.0f, 1, seed};
     }
 };
 
@@ -94,6 +99,18 @@ cuda::CudaError SampleTokenFromLogits(const float* d_logits_row,
                                       int32_t vocab_size,
                                       float temperature,
                                       uint64_t seed,
+                                      uint64_t step_counter,
+                                      int32_t row_idx,
+                                      int32_t* out_token_ptr,
+                                      float* out_probs,
+                                      cudaStream_t stream);
+
+// Phase 2 stochastic sampler: applies temperature scaling, optional top_k and sort-free
+// top_p (nucleus) filtering, renormalization over active vocab [0 .. vocab_size - 1],
+// and Philox4x32-10 inverse-CDF sampling. If out_probs is non-null, writes filtered probs.
+cuda::CudaError SampleTokenWithParams(const float* d_logits_row,
+                                      int32_t vocab_size,
+                                      const SamplingParams& params,
                                       uint64_t step_counter,
                                       int32_t row_idx,
                                       int32_t* out_token_ptr,

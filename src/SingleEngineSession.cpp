@@ -672,31 +672,6 @@ CudaError SingleEngineSession::EnqueueArgMaxToDevice(int32_t logit_row,
     return CudaError();
 }
 
-CudaError SingleEngineSession::ArgMaxToken(int32_t logit_row,
-                                           int32_t& out_token,
-                                           bool use_gpu) {
-    if (use_gpu) {
-        CUDA_TRY(EnqueueArgMaxToDevice(logit_row, z_argmax_token_.data()));
-        CUDA_TRY(cudaStreamSynchronize(stream_));
-        out_token = z_argmax_token_[0];
-    } else {
-        // Copy logits via Block::to_vector and scan only active vocabulary [0 .. vocab_size - 1]
-        // for the requested logit_row on the host (ignoring padded columns)
-        std::vector<float> host_logits;
-        CUDA_TRY(d_logits_.to_vector(host_logits, stream_));
-
-        const size_t row_offset = static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
-        if (row_offset + cfg_.vocab_size > host_logits.size()) {
-            CUDA_GENERAL_ERROR("logit_row out of bounds in ArgMaxToken");
-        }
-        auto row_begin = host_logits.begin() + static_cast<std::ptrdiff_t>(row_offset);
-        auto row_end   = row_begin + cfg_.vocab_size;
-        auto max_it    = std::max_element(row_begin, row_end);
-        out_token = static_cast<int32_t>(std::distance(row_begin, max_it));
-    }
-    return CudaError();
-}
-
 CudaError SingleEngineSession::EnqueueSampleToDevice(int32_t logit_row,
                                                      int32_t* d_out_token,
                                                      const SamplingParams& sampling,
@@ -707,15 +682,159 @@ CudaError SingleEngineSession::EnqueueSampleToDevice(int32_t logit_row,
     }
     const float* row_ptr = d_logits_.data() +
                            static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
-    CUDA_TRY(SampleTokenFromLogits(row_ptr,
+    CUDA_TRY(SampleTokenWithParams(row_ptr,
                                    cfg_.vocab_size,
-                                   sampling.temperature,
-                                   sampling.seed,
+                                   sampling,
                                    step_counter,
                                    logit_row,
                                    d_out_token,
                                    out_probs,
                                    stream_));
+
+    return CudaError();
+}
+
+cuda::CudaError SingleEngineSession::SampleTokenCpu(int32_t logit_row,
+                                                    int32_t& out_token,
+                                                    const SamplingParams& sampling,
+                                                    uint64_t step_counter) {
+    CUDA_TRY(d_logits_.to_vector(h_logits_scratch_, stream_));
+
+    const size_t row_offset = static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
+    const size_t vocab_n = static_cast<size_t>(cfg_.vocab_size);
+    if (row_offset + vocab_n > h_logits_scratch_.size()) {
+        CUDA_GENERAL_ERROR("logit_row or vocab_size out of bounds in SampleToken");
+    }
+    if (h_probs_scratch_.size() < vocab_n) {
+        h_probs_scratch_.resize(vocab_n);
+    }
+
+    const float inv_temp = 1.0f / sampling.temperature;
+    const float* row = h_logits_scratch_.data() + row_offset;
+
+    // 1. Sanitize logits & locate deterministic argmax (lowest index on tie)
+    float max_scaled = -FLT_MAX;
+    int32_t argmax_idx = 0;
+    for (size_t i = 0; i < vocab_n; ++i) {
+        const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
+        const float scaled = v * inv_temp;
+        if (scaled > max_scaled || (scaled == max_scaled && static_cast<int32_t>(i) < argmax_idx)) {
+            max_scaled = scaled;
+            argmax_idx = static_cast<int32_t>(i);
+        }
+    }
+
+    // 2. Optional top_k mask (applied before softmax/top_p, matching Phase 2 GPU order)
+    std::vector<uint8_t> keep_mask(vocab_n, 1U);
+    if (sampling.top_k > 0 && static_cast<size_t>(sampling.top_k) < vocab_n) {
+        const size_t k = static_cast<size_t>(sampling.top_k);
+        std::vector<int32_t> indices(vocab_n);
+        std::iota(indices.begin(), indices.end(), 0);
+
+        std::nth_element(
+            indices.begin(),
+            indices.begin() + static_cast<std::ptrdiff_t>(k),
+            indices.end(),
+            [&](int32_t a, int32_t b) {
+                const float sa = std::isfinite(row[a]) ? (row[a] * inv_temp) : -FLT_MAX;
+                const float sb = std::isfinite(row[b]) ? (row[b] * inv_temp) : -FLT_MAX;
+                if (sa != sb) return sa > sb;
+                return a < b;
+            });
+
+        std::fill(keep_mask.begin(), keep_mask.end(), 0U);
+        for (size_t i = 0; i < k; ++i) {
+            keep_mask[static_cast<size_t>(indices[i])] = 1U;
+        }
+    }
+
+    // 3. Softmax over top_k-filtered logits
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < vocab_n; ++i) {
+        if (!keep_mask[i]) {
+            h_probs_scratch_[i] = 0.0;
+            continue;
+        }
+        const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
+        const float scaled = v * inv_temp;
+        const double e = std::isfinite(max_scaled)
+                             ? std::exp(static_cast<double>(scaled - max_scaled))
+                             : 0.0;
+        h_probs_scratch_[i] = e;
+        sum_exp += e;
+    }
+
+    if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) {
+        out_token = argmax_idx;
+        return CudaError();
+    }
+
+    for (size_t i = 0; i < vocab_n; ++i) {
+        h_probs_scratch_[i] /= sum_exp;
+    }
+
+    // 4. Optional top_p (nucleus) truncation (always retaining argmax_idx)
+    const float top_p = (sampling.top_p <= 0.0f || sampling.top_p > 1.0f) ? 1.0f : sampling.top_p;
+    if (top_p < 1.0f) {
+        std::vector<int32_t> order(vocab_n);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            const double pa = h_probs_scratch_[static_cast<size_t>(a)];
+            const double pb = h_probs_scratch_[static_cast<size_t>(b)];
+            if (pa != pb) return pa > pb;
+            return a < b;
+        });
+
+        double cum_prob = 0.0;
+        size_t cutoff_pos = 0;
+        for (; cutoff_pos < order.size(); ++cutoff_pos) {
+            const size_t idx = static_cast<size_t>(order[cutoff_pos]);
+            cum_prob += h_probs_scratch_[idx];
+            if (cum_prob >= static_cast<double>(top_p)) {
+                ++cutoff_pos;
+                break;
+            }
+        }
+
+        std::vector<uint8_t> nucleus_keep(vocab_n, 0U);
+        for (size_t i = 0; i < cutoff_pos; ++i) {
+            nucleus_keep[static_cast<size_t>(order[i])] = 1U;
+        }
+        nucleus_keep[static_cast<size_t>(argmax_idx)] = 1U;
+
+        double renorm_sum = 0.0;
+        for (size_t i = 0; i < vocab_n; ++i) {
+            if (!nucleus_keep[i]) {
+                h_probs_scratch_[i] = 0.0;
+            }
+            renorm_sum += h_probs_scratch_[i];
+        }
+
+        if (renorm_sum > 0.0 && std::isfinite(renorm_sum)) {
+            for (size_t i = 0; i < vocab_n; ++i) {
+                h_probs_scratch_[i] /= renorm_sum;
+            }
+        } else {
+            std::fill(h_probs_scratch_.begin(), h_probs_scratch_.end(), 0.0);
+            h_probs_scratch_[static_cast<size_t>(argmax_idx)] = 1.0;
+        }
+    }
+
+    // 5. Shared Philox4x32-10 inverse-CDF draw
+    Philox4x32State rng = Philox4x32::MakeState(
+        sampling.seed, step_counter, logit_row, /*sub_idx=*/0U);
+    const double u = static_cast<double>(Philox4x32::Uniform01(rng));
+
+    double cdf = 0.0;
+    int32_t chosen = argmax_idx;
+    for (size_t i = 0; i < vocab_n; ++i) {
+        cdf += h_probs_scratch_[i];
+        if (u <= cdf) {
+            chosen = static_cast<int32_t>(i);
+            break;
+        }
+    }
+    out_token = chosen;
     return CudaError();
 }
 
@@ -725,7 +844,7 @@ CudaError SingleEngineSession::SampleToken(int32_t logit_row,
                                            const SamplingParams& sampling,
                                            uint64_t step_counter) {
     if (sampling.temperature <= 0.0f) {
-        CUDA_GENERAL_ERROR("SampleToken requires temperature > 0.0f; use ArgMaxToken or GetToken");
+        CUDA_GENERAL_ERROR("SampleToken requires temperature > 0.0f");
     }
     if (logit_row < 0 || logit_row > cfg_.max_draft_len || cfg_.vocab_size <= 0) {
         CUDA_GENERAL_ERROR("Invalid logit_row or vocab_size in SampleToken");
@@ -735,69 +854,9 @@ CudaError SingleEngineSession::SampleToken(int32_t logit_row,
                                        sampling, step_counter, nullptr));
         CUDA_TRY(cudaStreamSynchronize(stream_));
         out_token = z_argmax_token_[0];
-    } else {
-        CUDA_TRY(d_logits_.to_vector(h_logits_scratch_, stream_));
-
-        const size_t row_offset = static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
-        const size_t vocab_n = static_cast<size_t>(cfg_.vocab_size);
-        if (row_offset + vocab_n > h_logits_scratch_.size()) {
-            CUDA_GENERAL_ERROR("logit_row or vocab_size out of bounds in SampleToken");
-        }
-        if (h_probs_scratch_.size() < vocab_n) {
-            h_probs_scratch_.resize(vocab_n);
-        }
-
-        const float inv_temp = 1.0f / sampling.temperature;
-        const float* row = h_logits_scratch_.data() + row_offset;
-
-        float max_scaled = -FLT_MAX;
-        for (size_t i = 0; i < vocab_n; ++i) {
-            const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
-            const float scaled = v * inv_temp;
-            if (scaled > max_scaled) {
-                max_scaled = scaled;
-            }
-        }
-
-        double sum_exp = 0.0;
-        for (size_t i = 0; i < vocab_n; ++i) {
-            const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
-            const float scaled = v * inv_temp;
-            const double e = std::exp(static_cast<double>(scaled - max_scaled));
-            h_probs_scratch_[i] = e;
-            sum_exp += e;
-        }
-
-        if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) {
-            float best = -FLT_MAX;
-            int32_t best_idx = 0;
-            for (size_t i = 0; i < vocab_n; ++i) {
-                const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
-                if (v > best) {
-                    best = v;
-                    best_idx = static_cast<int32_t>(i);
-                }
-            }
-            out_token = best_idx;
-            return CudaError();
-        }
-
-        Philox4x32State rng = Philox4x32::MakeState(
-            sampling.seed, step_counter, logit_row, /*sub_idx=*/0U);
-        const double u = static_cast<double>(Philox4x32::Uniform01(rng));
-
-        double cdf = 0.0;
-        int32_t chosen = static_cast<int32_t>(vocab_n) - 1;
-        for (size_t i = 0; i < vocab_n; ++i) {
-            cdf += h_probs_scratch_[i] / sum_exp;
-            if (u <= cdf) {
-                chosen = static_cast<int32_t>(i);
-                break;
-            }
-        }
-        out_token = chosen;
+        return CudaError();
     }
-    return CudaError();
+    return SampleTokenCpu(logit_row, out_token, sampling, step_counter);
 }
 
 CudaError SingleEngineSession::GetToken(int32_t logit_row,
@@ -805,9 +864,33 @@ CudaError SingleEngineSession::GetToken(int32_t logit_row,
                                         bool use_gpu,
                                         const SamplingParams& sampling,
                                         uint64_t step_counter) {
-    if (sampling.IsGreedy()) {
-        return ArgMaxToken(logit_row, out_token, use_gpu);
+    if (logit_row < 0 || logit_row > cfg_.max_draft_len || cfg_.vocab_size <= 0) {
+        CUDA_GENERAL_ERROR("Invalid logit_row or vocab_size in GetToken");
     }
+
+    if (sampling.IsGreedy()) {
+        if (use_gpu) {
+            CUDA_TRY(EnqueueSampleToDevice(logit_row, z_argmax_token_.data(),
+                                           sampling, step_counter, nullptr));
+            CUDA_TRY(cudaStreamSynchronize(stream_));
+            out_token = z_argmax_token_[0];
+            return CudaError();
+        }
+
+        std::vector<float> host_logits;
+        CUDA_TRY(d_logits_.to_vector(host_logits, stream_));
+
+        const size_t row_offset = static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
+        if (row_offset + cfg_.vocab_size > host_logits.size()) {
+            CUDA_GENERAL_ERROR("logit_row out of bounds in GetToken");
+        }
+        auto row_begin = host_logits.begin() + static_cast<std::ptrdiff_t>(row_offset);
+        auto row_end   = row_begin + cfg_.vocab_size;
+        auto max_it    = std::max_element(row_begin, row_end);
+        out_token = static_cast<int32_t>(std::distance(row_begin, max_it));
+        return CudaError();
+    }
+
     return SampleToken(logit_row, out_token, use_gpu, sampling, step_counter);
 }
 

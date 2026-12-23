@@ -116,19 +116,6 @@ public:
                                           uint64_t step_counter = 0,
                                           float* out_probs = nullptr);
 
-    // Synchronous greedy argmax returning the selected token on the CPU
-    cuda::CudaError ArgMaxToken(int32_t logit_row,
-                                int32_t& out_token,
-                                bool use_gpu = false);
-
-    // Explicit stochastic token selection (CPU D2H + softmax/discrete_distribution,
-    // or GPU Philox4x32 softmax/CDF + sync). Does not delegate to ArgMaxToken.
-    cuda::CudaError SampleToken(int32_t logit_row,
-                                int32_t& out_token,
-                                bool use_gpu,
-                                const SamplingParams& sampling,
-                                uint64_t step_counter = 0);
-
     // Unified dispatcher: uses ArgMaxToken when sampling.IsGreedy(), else SampleToken.
     cuda::CudaError GetToken(int32_t logit_row,
                              int32_t& out_token,
@@ -149,6 +136,21 @@ public:
     const std::vector<std::string>& GetUnboundInputNames() const noexcept { return unbound_input_names_; }
 
 private:
+    // CPU counterpart to EnqueueSampleToDevice: copies logit_row to host scratch,
+    // applies temperature / top_k / top_p / Philox4x32 CDF, and writes out_token.
+    cuda::CudaError SampleTokenCpu(int32_t logit_row,
+                                   int32_t& out_token,
+                                   const SamplingParams& sampling,
+                                   uint64_t step_counter);
+
+    // Explicit stochastic token selection (CPU D2H + softmax/discrete_distribution,
+    // or GPU Philox4x32 softmax/CDF + sync). Does not delegate to ArgMaxToken.
+    cuda::CudaError SampleToken(int32_t logit_row,
+                                int32_t& out_token,
+                                bool use_gpu,
+                                const SamplingParams& sampling,
+                                uint64_t step_counter = 0);
+
     cuda::CudaError BindShapesAndEnqueue(int32_t num_tokens,
                                          int32_t num_logits_to_gather);
 

@@ -540,4 +540,82 @@ TEST_F(VerificationKernelsTest, Philox4x32_CpuAndGpuMatchExactSequence) {
     EXPECT_EQ(cpu_draws.size(), static_cast<size_t>(kDraws));
 }
 
+TEST_F(VerificationKernelsTest, SampleTokenWithParams_TopKOneMatchesGreedyArgMax) {
+    constexpr int32_t kVocab = 512;
+    std::vector<float> h_logits(kVocab, -3.0f);
+    h_logits[311] = 9.0f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    SamplingParams params{0.8f, 0.9f, /*top_k=*/1, 42ULL};
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
+        d_logits.data(), kVocab, params, 0ULL, 0, z_out.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+    EXPECT_EQ(z_out[0], 311);
+}
+
+TEST_F(VerificationKernelsTest, SampleTokenWithParams_TopPAlwaysRetainsArgMaxAndRenormalizes) {
+    constexpr int32_t kVocab = 256;
+    std::vector<float> h_logits(kVocab, 0.0f);
+    h_logits[77] = 10.0f; // Dominant token
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+    cuda::Block<float> d_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.resize_fill(kVocab, 0.0f, *stream_));
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    // Tiny top_p must still keep argmax (77) and renormalize probabilities to ~1.0
+    SamplingParams params{1.0f, /*top_p=*/1e-4f, /*top_k=*/0, 42ULL};
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
+        d_logits.data(), kVocab, params, 1ULL, 0, z_out.data(), d_probs.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    EXPECT_EQ(z_out[0], 77);
+    std::vector<float> h_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.to_vector(h_probs, *stream_));
+    float sum = 0.0f;
+    for (float p : h_probs) {
+        EXPECT_GE(p, 0.0f);
+        sum += p;
+    }
+    EXPECT_NEAR(sum, 1.0f, 1e-3f);
+    EXPECT_GT(h_probs[77], 0.99f);
+}
+
+TEST_F(VerificationKernelsTest, SampleTokenWithParams_TopKThenTopPPrunesTail) {
+    constexpr int32_t kVocab = 128;
+    std::vector<float> h_logits(kVocab, 0.0f);
+    h_logits[5] = 4.0f;
+    h_logits[6] = 3.5f;
+    h_logits[7] = 3.0f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+    cuda::Block<float> d_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.resize_fill(kVocab, 0.0f, *stream_));
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+    SamplingParams params{0.7f, /*top_p=*/0.8f, /*top_k=*/16, 42ULL};
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
+        d_logits.data(), kVocab, params, 2ULL, 0, z_out.data(), d_probs.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    std::vector<float> h_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.to_vector(h_probs, *stream_));
+    float sum = 0.0f;
+    int32_t nonzero = 0;
+    for (float p : h_probs) {
+        if (p > 0.0f) ++nonzero;
+        sum += p;
+    }
+    EXPECT_NEAR(sum, 1.0f, 1e-3f);
+    EXPECT_LE(nonzero, 16);
+}
+
 } // namespace mespdec

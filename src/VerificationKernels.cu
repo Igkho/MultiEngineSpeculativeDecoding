@@ -39,114 +39,271 @@ __device__ __forceinline__ float WarpReduceSum(float val) {
     return val;
 }
 
-// Phase 1 stochastic sampler: temperature-scaled softmax + inverse-CDF sampling.
-// Uses a single block over active vocabulary [0 .. vocab_size - 1] with shared-memory
-// block reductions so no dynamic allocation is needed.
-__global__ void SampleFromLogitsKernel(const float* __restrict__ d_logits_row,
-                                       int32_t vocab_size,
-                                       float inv_temp,
-                                       uint64_t seed,
-                                       uint64_t step_counter,
-                                       int32_t row_idx,
-                                       int32_t* __restrict__ out_token_ptr,
-                                       float* __restrict__ out_probs) {
+constexpr int32_t kTopPHistBins = 256;
+
+// Computes the exact top-K cutoff logit (or -FLT_MAX if top_k <= 0 or >= vocab_size)
+// using iterative threshold/count refinement over active logits [0 .. vocab_size - 1].
+// Avoids O(V log V) sorting and keeps VRAM footprint at O(1).
+__device__ float FindTopKThreshold(const float* __restrict__ d_logits_row,
+                                   int32_t vocab_size,
+                                   float inv_temp,
+                                   int32_t top_k,
+                                   float* s_reduce) {
+    if (top_k <= 0 || top_k >= vocab_size) {
+        return -FLT_MAX;
+    }
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & (kWarpSize - 1);
+    const int32_t wid = tid >> 5;
+
+    // Find [lo, hi] range of finite scaled logits
+    float local_min = FLT_MAX;
+    float local_max = -FLT_MAX;
+    for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+        const float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+        local_min = fminf(local_min, v);
+        local_max = fmaxf(local_max, v);
+    }
+
+    // Block min/max via warp shuffles + s_reduce
+    for (int offset = kWarpSize / 2; offset >= 1; offset >>= 1) {
+        local_min = fminf(local_min, __shfl_down_sync(0xFFFFFFFF, local_min, offset));
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFF, local_max, offset));
+    }
+    __shared__ float s_min[kMaxWarpsPerBlock];
+    __shared__ float s_max[kMaxWarpsPerBlock];
+    if (lane == 0) {
+        s_min[wid] = local_min;
+        s_max[wid] = local_max;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float mn = (lane < kMaxWarpsPerBlock) ? s_min[lane] : FLT_MAX;
+        float mx = (lane < kMaxWarpsPerBlock) ? s_max[lane] : -FLT_MAX;
+        for (int offset = kWarpSize / 2; offset >= 1; offset >>= 1) {
+            mn = fminf(mn, __shfl_down_sync(0xFFFFFFFF, mn, offset));
+            mx = fmaxf(mx, __shfl_down_sync(0xFFFFFFFF, mx, offset));
+        }
+        if (lane == 0) {
+            s_min[0] = mn;
+            s_max[0] = mx;
+        }
+    }
+    __syncthreads();
+
+    float lo = s_min[0];
+    float hi = s_max[0];
+    __shared__ int32_t s_count;
+
+    // 20 binary-search iterations narrow threshold to ~1e-6 relative precision
+    for (int iter = 0; iter < 20; ++iter) {
+        const float mid = 0.5f * (lo + hi);
+        int32_t cnt = 0;
+        for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+            const float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+            if (v >= mid) {
+                ++cnt;
+            }
+        }
+        // Warp + block sum of cnt
+        for (int offset = kWarpSize / 2; offset >= 1; offset >>= 1) {
+            cnt += __shfl_down_sync(0xFFFFFFFF, cnt, offset);
+        }
+        __shared__ int32_t s_warp_cnt[kMaxWarpsPerBlock];
+        if (lane == 0) s_warp_cnt[wid] = cnt;
+        __syncthreads();
+        if (wid == 0) {
+            int32_t total = (lane < kMaxWarpsPerBlock) ? s_warp_cnt[lane] : 0;
+            for (int offset = kWarpSize / 2; offset >= 1; offset >>= 1) {
+                total += __shfl_down_sync(0xFFFFFFFF, total, offset);
+            }
+            if (lane == 0) s_count = total;
+        }
+        __syncthreads();
+
+        if (s_count >= top_k) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (void)s_reduce;
+    return lo;
+}
+
+__global__ void SampleFromLogitsFilteredKernel(const float* __restrict__ d_logits_row,
+                                               int32_t vocab_size,
+                                               float inv_temp,
+                                               int32_t top_k,
+                                               float top_p,
+                                               uint64_t seed,
+                                               uint64_t step_counter,
+                                               int32_t row_idx,
+                                               int32_t* __restrict__ out_token_ptr,
+                                               float* __restrict__ out_probs) {
     __shared__ float s_reduce[kMaxWarpsPerBlock];
+    __shared__ int32_t s_idx_reduce[kMaxWarpsPerBlock];
     __shared__ float s_scalar;
+    __shared__ int32_t s_argmax_idx;
+    __shared__ uint32_t s_hist[kTopPHistBins];
+    __shared__ float s_p_cutoff;
     __shared__ int32_t s_chosen;
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t lane = tid & (kWarpSize - 1);
     const int32_t wid = tid >> 5;
 
-    // Pass 1: Max scaled logit over active vocab (handles -inf / NaN / extreme values safely)
+    // Step 0: Optional top_k cutoff (applied before softmax/top_p)
+    const float top_k_cutoff = FindTopKThreshold(d_logits_row, vocab_size, inv_temp, top_k, s_reduce);
+
+    // Pass 1: Max scaled logit & active argmax (guarantees top-1 is never pruned by top_p)
     float local_max = -FLT_MAX;
+    int32_t local_idx = 0;
     for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
-        float v = d_logits_row[col];
-        if (!isfinite(v)) {
+        float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+        if (v < top_k_cutoff) {
             v = -FLT_MAX;
         }
-        float scaled = v * inv_temp;
-        if (scaled > local_max) {
-            local_max = scaled;
-        }
+        ReduceMaxPair(local_max, local_idx, v, col);
     }
-    int32_t dummy_idx = 0;
-    WarpReduceArgMax(local_max, dummy_idx);
+    WarpReduceArgMax(local_max, local_idx);
+    // if (lane == 0) {
+    //     s_reduce[wid] = local_max;
+    //     s_reduce[wid + kMaxWarpsPerBlock / 2] = 0.0f; // unused guard
+    // }
     if (lane == 0) {
         s_reduce[wid] = local_max;
+        s_idx_reduce[wid] = local_idx;
     }
     __syncthreads();
-
     if (wid == 0) {
         float m = (lane < kMaxWarpsPerBlock) ? s_reduce[lane] : -FLT_MAX;
-        int32_t d_idx = 0;
-        WarpReduceArgMax(m, d_idx);
+        int32_t idx = (lane < kMaxWarpsPerBlock) ? s_idx_reduce[lane] : 0;
+        WarpReduceArgMax(m, idx);
         if (lane == 0) {
             s_scalar = m;
+            s_argmax_idx = idx;
         }
     }
     __syncthreads();
     const float max_scaled = s_scalar;
+    const int32_t argmax_idx = s_argmax_idx;
 
-    // Pass 2: Sum of exp(scaled - max_scaled)
+    // Pass 2: Unnormalized exp sum over top_k-filtered logits
     float local_sum = 0.0f;
     for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
-        float v = d_logits_row[col];
-        float scaled = isfinite(v) ? (v * inv_temp) : -FLT_MAX;
-        float e = expf(scaled - max_scaled);
+        float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+        float e = (v < top_k_cutoff || !isfinite(max_scaled)) ? 0.0f : expf(v - max_scaled);
         local_sum += e;
         if (out_probs != nullptr) {
             out_probs[col] = e;
         }
     }
     local_sum = WarpReduceSum(local_sum);
-    if (lane == 0) {
-        s_reduce[wid] = local_sum;
-    }
+    if (lane == 0) s_reduce[wid] = local_sum;
     __syncthreads();
-
     if (wid == 0) {
         float sum = (lane < kMaxWarpsPerBlock) ? s_reduce[lane] : 0.0f;
         sum = WarpReduceSum(sum);
-        if (lane == 0) {
-            s_scalar = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
-        }
+        if (lane == 0) s_scalar = sum;
     }
     __syncthreads();
-    const float inv_sum = s_scalar;
+    const float total_exp = s_scalar;
 
-    // Normalize out_probs if requested
+    // Pass 3: Sort-free top_p (nucleus) cutoff via 256-bin histogram on [0, 1] probabilities
+    float p_cutoff = 0.0f;
+    if (top_p < 1.0f && total_exp > 0.0f && isfinite(total_exp)) {
+        for (int32_t b = tid; b < kTopPHistBins; b += kArgMaxBlockThreads) {
+            s_hist[b] = 0U;
+        }
+        __syncthreads();
+
+        const float inv_total = 1.0f / total_exp;
+        for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+            float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+            float p = (v < top_k_cutoff) ? 0.0f : (expf(v - max_scaled) * inv_total);
+            int32_t bin = static_cast<int32_t>(p * static_cast<float>(kTopPHistBins - 1));
+            bin = max(0, min(kTopPHistBins - 1, bin));
+            atomicAdd(&s_hist[bin], 1U);
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            // Walk bins from highest probability (255) down to 0 until cumulative mass >= top_p.
+            // Approximate bin mass by bin_center * count for fast cutoff selection.
+            float acc = 0.0f;
+            int32_t cutoff_bin = 0;
+            for (int32_t b = kTopPHistBins - 1; b >= 0; --b) {
+                const float bin_prob = (static_cast<float>(b) + 0.5f) / static_cast<float>(kTopPHistBins);
+                acc += bin_prob * static_cast<float>(s_hist[b]);
+                if (acc >= top_p) {
+                    cutoff_bin = b;
+                    break;
+                }
+            }
+            s_p_cutoff = static_cast<float>(cutoff_bin) / static_cast<float>(kTopPHistBins);
+        }
+        __syncthreads();
+        p_cutoff = s_p_cutoff;
+    }
+
+    // Pass 4: Apply top_p mask (always keeping argmax_idx) & compute renormalized sum
+    const float inv_total_pass4 = (total_exp > 0.0f && isfinite(total_exp)) ? (1.0f / total_exp) : 0.0f;
+    float filtered_sum = 0.0f;
+    for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
+        float p = 0.0f;
+        if (inv_total_pass4 > 0.0f) {
+            float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+            p = (v < top_k_cutoff) ? 0.0f : (expf(v - max_scaled) * inv_total_pass4);
+            if (top_p < 1.0f && p < p_cutoff && col != argmax_idx) {
+                p = 0.0f;
+            }
+        }
+        filtered_sum += p;
+        if (out_probs != nullptr) {
+            out_probs[col] = p;
+        }
+    }
+    filtered_sum = WarpReduceSum(filtered_sum);
+    if (lane == 0) s_reduce[wid] = filtered_sum;
+    __syncthreads();
+    if (wid == 0) {
+        float sum = (lane < kMaxWarpsPerBlock) ? s_reduce[lane] : 0.0f;
+        sum = WarpReduceSum(sum);
+        if (lane == 0) s_scalar = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+    }
+    __syncthreads();
+    const float inv_filtered_sum = s_scalar;
+
     if (out_probs != nullptr) {
         for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
-            out_probs[col] *= inv_sum;
+            out_probs[col] *= inv_filtered_sum;
         }
         __syncthreads();
     }
 
-    // Pass 3: Deterministic inverse-CDF sampling via Philox4x32-10
+    // Pass 5: Deterministic Philox4x32-10 inverse-CDF sampling over filtered distribution
     if (tid == 0) {
-        Philox4x32State rng = Philox4x32::MakeState(seed, step_counter, row_idx, /*sub_idx=*/0U);
-        const float u = Philox4x32::Uniform01(rng);
-
-        if (inv_sum <= 0.0f) {
-            // Degenerate fallback: argmax over active vocab
-            float best = -FLT_MAX;
-            int32_t best_idx = 0;
-            for (int32_t col = 0; col < vocab_size; ++col) {
-                float v = d_logits_row[col];
-                if (isfinite(v) && v > best) {
-                    best = v;
-                    best_idx = col;
-                }
-            }
-            s_chosen = best_idx;
+        if (inv_filtered_sum <= 0.0f) {
+            s_chosen = argmax_idx;
         } else {
+            Philox4x32State rng = Philox4x32::MakeState(seed, step_counter, row_idx, /*sub_idx=*/0U);
+            const float u = Philox4x32::Uniform01(rng);
             float cdf = 0.0f;
-            int32_t chosen = vocab_size - 1;
+            int32_t chosen = argmax_idx;
             for (int32_t col = 0; col < vocab_size; ++col) {
-                float p = (out_probs != nullptr)
-                              ? out_probs[col]
-                              : (expf((isfinite(d_logits_row[col]) ? d_logits_row[col] * inv_temp : -FLT_MAX) - max_scaled) * inv_sum);
+                float p = 0.0f;
+                if (out_probs != nullptr) {
+                    p = out_probs[col];
+                } else {
+                    float v = isfinite(d_logits_row[col]) ? (d_logits_row[col] * inv_temp) : -FLT_MAX;
+                    p = (v < top_k_cutoff) ? 0.0f : (expf(v - max_scaled) * inv_total_pass4);
+                    if (top_p < 1.0f && p < p_cutoff && col != argmax_idx) {
+                        p = 0.0f;
+                    }
+                    p *= inv_filtered_sum;
+                }
                 cdf += p;
                 if (u <= cdf) {
                     chosen = col;
@@ -457,6 +614,30 @@ CudaError ArgMaxSingleRow(const float* d_logits_row,
     return CudaError();
 }
 
+CudaError SampleTokenWithParams(const float* d_logits_row,
+                                int32_t vocab_size,
+                                const SamplingParams& params,
+                                uint64_t step_counter,
+                                int32_t row_idx,
+                                int32_t* out_token_ptr,
+                                float* out_probs,
+                                cudaStream_t stream) {
+    if (d_logits_row == nullptr || out_token_ptr == nullptr || vocab_size <= 0) {
+        CUDA_GENERAL_ERROR("Invalid arguments in SampleTokenWithParams");
+    }
+    if (params.IsGreedy()) {
+        return ArgMaxSingleRow(d_logits_row, vocab_size, out_token_ptr, stream);
+    }
+
+    const float inv_temp = 1.0f / params.temperature;
+    const float clamped_top_p = (params.top_p <= 0.0f || params.top_p > 1.0f) ? 1.0f : params.top_p;
+    SampleFromLogitsFilteredKernel<<<1, kArgMaxBlockThreads, 0, stream>>>(
+        d_logits_row, vocab_size, inv_temp, params.top_k, clamped_top_p,
+        params.seed, step_counter, row_idx, out_token_ptr, out_probs);
+    CUDA_CHECK_KERNEL(stream);
+    return CudaError();
+}
+
 CudaError SampleTokenFromLogits(const float* d_logits_row,
                                 int32_t vocab_size,
                                 float temperature,
@@ -466,19 +647,13 @@ CudaError SampleTokenFromLogits(const float* d_logits_row,
                                 int32_t* out_token_ptr,
                                 float* out_probs,
                                 cudaStream_t stream) {
-    if (d_logits_row == nullptr || out_token_ptr == nullptr || vocab_size <= 0) {
-        CUDA_GENERAL_ERROR("Invalid arguments in SampleTokenFromLogits");
-    }
-    if (temperature <= 0.0f) {
-        return ArgMaxSingleRow(d_logits_row, vocab_size, out_token_ptr, stream);
-    }
-
-    const float inv_temp = 1.0f / temperature;
-    SampleFromLogitsKernel<<<1, kArgMaxBlockThreads, 0, stream>>>(
-        d_logits_row, vocab_size, inv_temp, seed, step_counter, row_idx,
-        out_token_ptr, out_probs);
-    CUDA_CHECK_KERNEL(stream);
-    return CudaError();
+    SamplingParams params{};
+    params.temperature = temperature;
+    params.top_k = 0;
+    params.top_p = 1.0f;
+    params.seed = seed;
+    return SampleTokenWithParams(d_logits_row, vocab_size, params,
+                                 step_counter, row_idx, out_token_ptr, out_probs, stream);
 }
 
 CudaError ArgMaxAndPrepareDraft(const float* d_logits_row,

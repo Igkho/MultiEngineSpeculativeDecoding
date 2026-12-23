@@ -104,8 +104,12 @@ TEST_F(SingleEngineSessionTest, InitializesAndMatchesCpuVsGpuArgMaxBitExact) {
 
     int32_t cpu_token = -1;
     int32_t gpu_token = -2;
-    ASSERT_CUDA_SUCCESS(session.ArgMaxToken(0, cpu_token, /*use_gpu=*/false));
-    ASSERT_CUDA_SUCCESS(session.ArgMaxToken(0, gpu_token, /*use_gpu=*/true));
+    // ASSERT_CUDA_SUCCESS(session.ArgMaxToken(0, cpu_token, /*use_gpu=*/false));
+    ASSERT_CUDA_SUCCESS(session.GetToken(0, cpu_token, /*use_gpu=*/false,
+                                         SamplingParams::Greedy(), 0ULL));
+    // ASSERT_CUDA_SUCCESS(session.ArgMaxToken(0, gpu_token, /*use_gpu=*/true));
+    ASSERT_CUDA_SUCCESS(session.GetToken(0, gpu_token, /*use_gpu=*/true,
+                                         SamplingParams::Greedy(), 0ULL));
 
     EXPECT_GE(gpu_token, 0);
     EXPECT_LT(gpu_token, cfg.vocab_size);
@@ -193,7 +197,9 @@ TEST_F(SingleEngineSessionTest, TargetEngineDynamicBindingsAndMultiTokenVerifica
     ASSERT_CUDA_SUCCESS(session.Forward(prompt, 0, /*is_context=*/true, 1, /*use_gpu_prep=*/true));
 
     int32_t bonus_token = -1;
-    ASSERT_CUDA_SUCCESS(session.ArgMaxToken(0, bonus_token, /*use_gpu=*/true));
+    // ASSERT_CUDA_SUCCESS(session.ArgMaxToken(0, bonus_token, /*use_gpu=*/true));
+    ASSERT_CUDA_SUCCESS(session.GetToken(0, bonus_token, /*use_gpu=*/true,
+                                         SamplingParams::Greedy(), 0ULL));
 
     // 3. Multi-token Target verification + VerifySpeculativeStep (would fault if d_logits_ had only 1 row!)
     const int32_t test_k = std::min(6, session.GetConfig().max_draft_len);

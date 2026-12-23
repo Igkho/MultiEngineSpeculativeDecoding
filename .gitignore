@@ -7,5 +7,6 @@ temp/
 *.engine
 *.safetensors
 *.cache
+diff*.txt
 test_temp_*/
 output/

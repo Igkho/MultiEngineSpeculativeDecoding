@@ -170,12 +170,8 @@ CudaError SpeculativeEngine::RunAutoregressive(SingleEngineSession& session,
             CUDA_TRY(target_fwd_timer_.Stop(*stream_));
 
             CUDA_TRY(verify_timer_.Start(*stream_));
-            if (sampling.IsGreedy()) {
-                CUDA_TRY(session.EnqueueArgMaxToDevice(0, z_draft_proposals_.data()));
-            } else {
-                CUDA_TRY(session.EnqueueSampleToDevice(0, z_draft_proposals_.data(),
-                                                       sampling, rng_step_counter_++));
-            }
+            CUDA_TRY(session.EnqueueSampleToDevice(0, z_draft_proposals_.data(),
+                                                   sampling, rng_step_counter_++));
             CUDA_TRY(verify_timer_.Stop(*stream_));
 
             CUDA_TRY(cudaStreamSynchronize(*stream_));
@@ -323,7 +319,8 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
     int32_t verified_kv_len = prompt_len;
     int32_t bonus_token = 0;
     stage_sw.Start();
-    CUDA_TRY(target_session_->ArgMaxToken(0, bonus_token, use_gpu_verify));
+    CUDA_TRY(target_session_->GetToken(0, bonus_token, use_gpu_verify,
+                                       SamplingParams::Greedy(), 0ULL));
     result.sample_d2h_ms += stage_sw.StopMs();
     result.output_tokens.push_back(bonus_token);
 
@@ -496,7 +493,8 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
                     result.draft_forward_ms += stage_sw.StopMs();
                     int32_t draft_out = 0;
                     stage_sw.Start();
-                    CUDA_TRY(draft_session_->ArgMaxToken(0, draft_out, false));
+                    CUDA_TRY(draft_session_->GetToken(0, draft_out, false /*use_gpu_verify*/,
+                                                      SamplingParams::Greedy(), 0ULL));
                     result.sample_d2h_ms += stage_sw.StopMs();
                     draft_proposals[d] = draft_out;
                 }
@@ -521,7 +519,8 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
             for (int32_t d = 0; d < cur_k; ++d) {
                 int32_t target_choice = 0;
                 stage_sw.Start();
-                CUDA_TRY(target_session_->ArgMaxToken(d, target_choice, false));
+                CUDA_TRY(target_session_->GetToken(d, target_choice, false /*use_gpu_verify*/,
+                                                   SamplingParams::Greedy(), 0ULL));
                 result.sample_d2h_ms += stage_sw.StopMs();
 
                 if (target_choice == draft_proposals[d]) {
@@ -548,7 +547,8 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
             if (!hit_eos && n_accepted == cur_k &&
                 static_cast<int32_t>(result.output_tokens.size()) < max_new_tokens) {
                 stage_sw.Start();
-                CUDA_TRY(target_session_->ArgMaxToken(cur_k, next_bonus_token, false));
+                CUDA_TRY(target_session_->GetToken(cur_k, next_bonus_token, false /*use_gpu_verify*/,
+                                                   SamplingParams::Greedy(), 0ULL));
                 result.sample_d2h_ms += stage_sw.StopMs();
             }
 
