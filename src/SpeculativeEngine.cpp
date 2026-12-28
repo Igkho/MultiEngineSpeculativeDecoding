@@ -1,8 +1,11 @@
 #include "SpeculativeEngine.h"
+#include "CpuSampling.h"
 
 #include <algorithm>
 #include <dlfcn.h>
 #include <iostream>
+#include <cmath>
+#include <numeric>
 
 using namespace cuda;
 
@@ -107,6 +110,17 @@ CudaError SpeculativeEngine::Initialize(const std::string& target_engine_path,
         if (target_session_) {
             CUDA_TRY(target_session_->BindSharedWorkspace(d_shared_workspace_.data()));
         }
+    }
+
+    const int32_t draft_vocab = draft_session_ ? draft_session_->GetConfig().vocab_size : 0;
+    const int32_t target_vocab = target_session_ ? target_session_->GetConfig().vocab_size : 0;
+    prob_vocab_size_ = std::max(draft_vocab, target_vocab);
+    if (prob_vocab_size_ > 0) {
+        CUDA_TRY(d_draft_probs_.resize(
+            static_cast<size_t>(kMaxSpeculativeDraftLen) * prob_vocab_size_, *stream_));
+        CUDA_TRY(d_target_probs_.resize(
+            static_cast<size_t>(kMaxSpeculativeDraftLen + 1) * prob_vocab_size_, *stream_));
+        CUDA_TRY(d_accept_flags_.resize(kMaxSpeculativeDraftLen, *stream_));
     }
 
     CUDA_TRY(d_target_choices_scratch_.resize(kMaxSpeculativeDraftLen + 1, *stream_));
@@ -257,6 +271,239 @@ CudaError SpeculativeEngine::RunTargetOnly(const std::vector<int32_t>& prompt_to
                              use_gpu_verify, sampling);
 }
 
+bool SpeculativeEngine::CommitSpeculativeStep(int32_t n_accepted,
+                                              int32_t cur_k,
+                                              const int32_t* accepted_tokens,
+                                              int32_t next_bonus_token,
+                                              bool used_ngram_step,
+                                              int32_t max_new_tokens,
+                                              bool stop_on_eos,
+                                              NGramPreDrafter& pre_drafter,
+                                              int32_t& verified_kv_len,
+                                              int32_t& out_bonus_token,
+                                              GenerationResult& result) {
+    bool hit_eos = false;
+    int32_t actual_accepted = 0;
+
+    for (int32_t d = 0; d < n_accepted; ++d) {
+        const int32_t tok = accepted_tokens[d];
+        result.output_tokens.push_back(tok);
+        pre_drafter.AppendVerifiedToken(tok);
+        actual_accepted++;
+        result.accepted_tokens++;
+        if (used_ngram_step) {
+            result.ngram_accepted_tokens++;
+        }
+        if (stop_on_eos && IsEosToken(tok)) {
+            hit_eos = true;
+            break;
+        }
+        if (static_cast<int32_t>(result.output_tokens.size()) >= max_new_tokens) {
+            break;
+        }
+    }
+
+    if (actual_accepted < static_cast<int32_t>(result.acceptance_histogram.size())) {
+        result.acceptance_histogram[actual_accepted]++;
+    }
+    if (hit_eos || static_cast<int32_t>(result.output_tokens.size()) >= max_new_tokens) {
+        return false;
+    }
+
+    result.output_tokens.push_back(next_bonus_token);
+    pre_drafter.AppendVerifiedToken(next_bonus_token);
+    if (stop_on_eos && IsEosToken(next_bonus_token)) {
+        return false;
+    }
+
+    verified_kv_len += (1 + actual_accepted);
+    pre_drafter.ReconcileDraftKvCursor(verified_kv_len);
+    out_bonus_token = next_bonus_token;
+    return static_cast<int32_t>(result.output_tokens.size()) < max_new_tokens;
+}
+
+cuda::CudaError SpeculativeEngine::DraftProposalsCpu(int32_t cur_k,
+                                                     int32_t verified_kv_len,
+                                                     bool used_ngram_step,
+                                                     const SamplingParams& sampling,
+                                                     NGramPreDrafter& pre_drafter,
+                                                     std::vector<int32_t>& catchup_tokens,
+                                                     std::vector<int32_t>& out_proposals,
+                                                     std::vector<std::vector<double>>& out_draft_probs,
+                                                     Stopwatch& stage_sw,
+                                                     GenerationResult& result) {
+    out_proposals.assign(static_cast<size_t>(cur_k), 0);
+    out_draft_probs.assign(static_cast<size_t>(cur_k), {});
+
+    if (used_ngram_step) {
+        result.ngram_steps++;
+        result.ngram_drafted_tokens += cur_k;
+        for (int32_t d = 0; d < cur_k; ++d) {
+            out_proposals[static_cast<size_t>(d)] = z_draft_proposals_[d];
+        }
+        result.drafted_tokens += cur_k;
+        return CudaError();
+    }
+
+    const int32_t draft_vocab = draft_session_->GetConfig().vocab_size;
+    const int32_t draft_vocab_padded = draft_session_->GetConfig().vocab_size_padded;
+    std::vector<float> h_draft_logits(static_cast<size_t>(draft_vocab_padded), 0.0f);
+
+    for (int32_t d = 0; d < cur_k; ++d) {
+        stage_sw.Start();
+        if (d == 0) {
+            const int32_t catchup_past_kv = pre_drafter.ConsumeDraftCatchupSlice(
+                verified_kv_len, catchup_tokens);
+            CUDA_TRY(draft_session_->Forward(catchup_tokens, catchup_past_kv,
+                                             /*is_context=*/false, 1, false));
+        } else {
+            const int32_t step_past_kv = pre_drafter.GetDraftKvCursor();
+            CUDA_TRY(draft_session_->Forward({out_proposals[static_cast<size_t>(d - 1)]},
+                                             step_past_kv, /*is_context=*/false, 1, false));
+            pre_drafter.AdvanceDraftKvCursor(1);
+        }
+        CUDA_TRY(cudaStreamSynchronize(*stream_));
+        result.draft_forward_ms += stage_sw.StopMs();
+
+        int32_t draft_out = 0;
+        stage_sw.Start();
+        if (sampling.IsGreedy()) {
+            CUDA_TRY(draft_session_->GetToken(0, draft_out, false, SamplingParams::Greedy(), 0ULL));
+        } else {
+            CUDA_TRY(cudaMemcpyAsync(h_draft_logits.data(),
+                                     draft_session_->GetDeviceLogitsPtr(),
+                                     static_cast<size_t>(draft_vocab_padded) * sizeof(float),
+                                     cudaMemcpyDeviceToHost, *stream_));
+            CUDA_TRY(cudaStreamSynchronize(*stream_));
+            const CpuFilteredDist dist = ComputeCpuFilteredProbs(
+                h_draft_logits.data(), draft_vocab, sampling);
+            out_draft_probs[static_cast<size_t>(d)] = dist.probs;
+            draft_out = SampleFromProbsPhilox(dist.probs, sampling.seed,
+                                              rng_step_counter_++, d, 0U, dist.argmax);
+        }
+        result.sample_d2h_ms += stage_sw.StopMs();
+        out_proposals[static_cast<size_t>(d)] = draft_out;
+    }
+
+    result.drafted_tokens += cur_k;
+    return CudaError();
+}
+
+cuda::CudaError SpeculativeEngine::VerifyProposalsCpu(int32_t cur_k,
+                                                      int32_t verified_kv_len,
+                                                      int32_t bonus_token,
+                                                      bool used_ngram_step,
+                                                      const SamplingParams& sampling,
+                                                      const std::vector<int32_t>& draft_proposals,
+                                                      const std::vector<std::vector<double>>& draft_probs,
+                                                      std::vector<int32_t>& out_accepted_tokens,
+                                                      int32_t& out_n_accepted,
+                                                      int32_t& out_next_bonus_token,
+                                                      Stopwatch& stage_sw,
+                                                      GenerationResult& result) {
+    out_accepted_tokens.assign(static_cast<size_t>(cur_k + 1), 0);
+    out_n_accepted = 0;
+    out_next_bonus_token = 0;
+
+    std::vector<int32_t> target_inputs(static_cast<size_t>(cur_k + 1));
+    target_inputs[0] = bonus_token;
+    for (int32_t d = 0; d < cur_k; ++d) {
+        target_inputs[static_cast<size_t>(d + 1)] = draft_proposals[static_cast<size_t>(d)];
+    }
+
+    stage_sw.Start();
+    CUDA_TRY(target_session_->Forward(target_inputs, verified_kv_len,
+                                      /*is_context=*/false, cur_k + 1, false));
+    CUDA_TRY(cudaStreamSynchronize(*stream_));
+    result.target_forward_ms += stage_sw.StopMs();
+
+    if (sampling.IsGreedy()) {
+        for (int32_t d = 0; d < cur_k; ++d) {
+            int32_t target_choice = 0;
+            stage_sw.Start();
+            CUDA_TRY(target_session_->GetToken(d, target_choice, false, SamplingParams::Greedy(), 0ULL));
+            result.sample_d2h_ms += stage_sw.StopMs();
+
+            if (target_choice == draft_proposals[static_cast<size_t>(d)]) {
+                out_accepted_tokens[static_cast<size_t>(out_n_accepted++)] = target_choice;
+            } else {
+                out_next_bonus_token = target_choice;
+                break;
+            }
+        }
+        if (out_n_accepted == cur_k) {
+            stage_sw.Start();
+            CUDA_TRY(target_session_->GetToken(cur_k, out_next_bonus_token, false,
+                                               SamplingParams::Greedy(), 0ULL));
+            result.sample_d2h_ms += stage_sw.StopMs();
+        }
+        return CudaError();
+    }
+
+    const auto& target_cfg = target_session_->GetConfig();
+    const int32_t target_vocab = target_cfg.vocab_size;
+    const int32_t target_vocab_padded = target_cfg.vocab_size_padded;
+    const size_t target_rows = static_cast<size_t>(cur_k + 1);
+    const uint64_t step_id = rng_step_counter_++;
+
+    stage_sw.Start();
+    std::vector<float> h_target_logits(target_rows * static_cast<size_t>(target_vocab_padded), 0.0f);
+    CUDA_TRY(cudaMemcpyAsync(h_target_logits.data(),
+                             target_session_->GetDeviceLogitsPtr(),
+                             target_rows * static_cast<size_t>(target_vocab_padded) * sizeof(float),
+                             cudaMemcpyDeviceToHost, *stream_));
+    CUDA_TRY(cudaStreamSynchronize(*stream_));
+
+    std::vector<CpuFilteredDist> target_dists(target_rows);
+    for (int32_t r = 0; r <= cur_k; ++r) {
+        const float* row_ptr = h_target_logits.data() +
+                               static_cast<size_t>(r) * static_cast<size_t>(target_vocab_padded);
+        target_dists[static_cast<size_t>(r)] = ComputeCpuFilteredProbs(
+            row_ptr, target_vocab, sampling);
+    }
+
+    int32_t rejected_idx = cur_k;
+    for (int32_t d = 0; d < cur_k; ++d) {
+        const int32_t prop = draft_proposals[static_cast<size_t>(d)];
+        const auto& p_probs = target_dists[static_cast<size_t>(d)].probs;
+        const double p_val = (prop >= 0 && prop < target_vocab) ? p_probs[static_cast<size_t>(prop)] : 0.0;
+        const double q_val = used_ngram_step
+                                 ? 1.0
+                                 : ((prop >= 0 && prop < target_vocab)
+                                        ? draft_probs[static_cast<size_t>(d)][static_cast<size_t>(prop)]
+                                        : 0.0);
+        Philox4x32State rng = Philox4x32::MakeState(sampling.seed, step_id, d, 1U);
+        const double u = static_cast<double>(Philox4x32::Uniform01(rng));
+        if (u * q_val <= p_val) {
+            out_accepted_tokens[static_cast<size_t>(out_n_accepted++)] = prop;
+        } else {
+            rejected_idx = d;
+            break;
+        }
+    }
+
+    const auto& bonus_dist = target_dists[static_cast<size_t>(rejected_idx)];
+    if (rejected_idx == cur_k) {
+        out_next_bonus_token = SampleFromProbsPhilox(
+            bonus_dist.probs, sampling.seed, step_id, rejected_idx, 2U, bonus_dist.argmax);
+    } else {
+        const int32_t rejected_tok = draft_proposals[static_cast<size_t>(rejected_idx)];
+        const std::vector<double>* q_ptr = used_ngram_step
+                                               ? nullptr
+                                               : &draft_probs[static_cast<size_t>(rejected_idx)];
+        std::vector<double> residual;
+        if (ComputeCpuResidualProbs(bonus_dist.probs, q_ptr, used_ngram_step, rejected_tok, residual)) {
+            out_next_bonus_token = SampleFromProbsPhilox(
+                residual, sampling.seed, step_id, rejected_idx, 2U, bonus_dist.argmax);
+        } else {
+            out_next_bonus_token = SampleFromProbsPhilox(
+                bonus_dist.probs, sampling.seed, step_id, rejected_idx, 2U, bonus_dist.argmax);
+        }
+    }
+    result.sample_d2h_ms += stage_sw.StopMs();
+    return CudaError();
+}
+
 CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_tokens,
                                             int32_t max_new_tokens,
                                             int32_t draft_k,
@@ -265,10 +512,6 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
                                             bool use_gpu_verify,
                                             const NGramConfig& ngram_cfg,
                                             const SamplingParams& sampling) {
-    if (!sampling.IsGreedy()) {
-        CUDA_GENERAL_ERROR("Stochastic speculative rejection sampling is planned for Phase 3; "
-                           "use --mode draft or --mode target with --temperature > 0 in Phase 1.");
-    }
     if (!draft_session_ || !target_session_) {
         CUDA_GENERAL_ERROR("Both Draft and Target sessions must be initialized for Speculative mode");
     }
@@ -286,11 +529,13 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
                   << " to test larger K).\n";
         draft_k = engine_max_draft;
     }
+    rng_step_counter_ = 0;
     result = GenerationResult{};
     result.mode_label = "SPECULATIVE (" + draft_session_->GetModelName() +
                         " Draft + " + target_session_->GetModelName() + " Target" +
                         (ngram_cfg.enabled ? " + CPU N-Gram" : "") + ")";
     result.used_gpu_verify = use_gpu_verify;
+    result.used_stochastic_cpu_fallback = (!use_gpu_verify && !sampling.IsGreedy());
     result.prompt_tokens_count = static_cast<int32_t>(prompt_tokens.size());
     result.draft_k = draft_k;
     result.acceptance_histogram.assign(draft_k + 1, 0);
@@ -320,7 +565,7 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
     int32_t bonus_token = 0;
     stage_sw.Start();
     CUDA_TRY(target_session_->GetToken(0, bonus_token, use_gpu_verify,
-                                       SamplingParams::Greedy(), 0ULL));
+                                       sampling, rng_step_counter_++));
     result.sample_d2h_ms += stage_sw.StopMs();
     result.output_tokens.push_back(bonus_token);
 
@@ -358,6 +603,12 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
             // int32_t draft_kv_cursor = verified_kv_len;
 
             if (!used_ngram_step) {
+
+                const int32_t draft_vocab = draft_session_->GetConfig().vocab_size;
+                const bool has_draft_prob_buf =
+                    (prob_vocab_size_ >= draft_vocab) &&
+                    (d_draft_probs_.size() >= static_cast<size_t>(cur_k) * draft_vocab);
+
                 // Record a single GPU timer pair around the entire K-step Draft sequence
                 CUDA_TRY(draft_fwd_timer_.Start(*stream_));
 
@@ -375,13 +626,32 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
                         pre_drafter.AdvanceDraftKvCursor(1);
                     }
 
-                    if (d + 1 < cur_k) {
-                        // Fused: ArgMax for step d + input tensor preparation for step d + 1 in 1 kernel launch
-                        CUDA_TRY(draft_session_->EnqueueArgMaxAndPrepareNextDraft(
-                            0, &z_draft_proposals_.data()[d], pre_drafter.GetDraftKvCursor()));
+                    const int32_t next_past_kv = pre_drafter.GetDraftKvCursor();
+                    int32_t* out_tok_ptr = &z_draft_proposals_.data()[d];
+
+                    if (sampling.IsGreedy()) {
+                        if (d + 1 < cur_k) {
+                            // Fused: ArgMax for step d + input tensor preparation for step d + 1 in 1 kernel launch
+                            CUDA_TRY(draft_session_->EnqueueArgMaxAndPrepareNextDraft(
+                                0, out_tok_ptr, pre_drafter.GetDraftKvCursor()));
+                        } else {
+                            CUDA_TRY(draft_session_->EnqueueArgMaxToDevice(0, out_tok_ptr));
+                        }
                     } else {
-                        CUDA_TRY(draft_session_->EnqueueArgMaxToDevice(
-                            0, &z_draft_proposals_.data()[d]));
+                        if (!has_draft_prob_buf) {
+                            CUDA_GENERAL_ERROR("d_draft_probs_ capacity insufficient for stochastic drafting");
+                        }
+                        // For the tail step (d + 1 == cur_k), next-step tensors are unused,
+                        // so pass dummy/current cursor values safely or keep a no-op/next prep.
+                        const int32_t prep_past_kv = (d + 1 < cur_k) ? next_past_kv : next_past_kv;
+                        CUDA_TRY(draft_session_->EnqueueSampleAndPrepareNextDraft(0,
+                                                                                  sampling,
+                                                                                  rng_step_counter_++,
+                                                                                  d,
+                                                                                  out_tok_ptr,
+                                                                                  d_draft_probs_.data(),
+                                                                                  prep_past_kv,
+                                                                                  prompt_len));
                     }
                 }
                 CUDA_TRY(draft_fwd_timer_.Stop(*stream_));
@@ -400,15 +670,44 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
 
             // Enqueue parallel Target ArgMax + Warp-Ballot Verification on the GPU
             auto* verify_res_ptr = z_verify_result_raw_.data();
+            const auto& target_cfg = target_session_->GetConfig();
             CUDA_TRY(verify_timer_.Start(*stream_));
-            CUDA_TRY(VerifySpeculativeStep(target_session_->GetDeviceLogitsPtr(),
-                                           target_session_->GetConfig().vocab_size,
-                                           target_session_->GetConfig().vocab_size_padded,
-                                           z_draft_proposals_.data(),
-                                           cur_k,
-                                           d_target_choices_scratch_.data(),
-                                           verify_res_ptr,
-                                           *stream_));
+            if (sampling.IsGreedy()) {
+                CUDA_TRY(VerifySpeculativeStep(target_session_->GetDeviceLogitsPtr(),
+                                               target_cfg.vocab_size,
+                                               target_cfg.vocab_size_padded,
+                                               z_draft_proposals_.data(),
+                                               cur_k,
+                                               d_target_choices_scratch_.data(),
+                                               verify_res_ptr,
+                                               *stream_));
+            } else {
+                const bool has_stoch_scratch =
+                    (prob_vocab_size_ >= target_cfg.vocab_size) &&
+                    (d_target_probs_.size() >= static_cast<size_t>(cur_k + 1) * target_cfg.vocab_size) &&
+                    (d_accept_flags_.size() >= static_cast<size_t>(cur_k));
+                if (!has_stoch_scratch) {
+                    CUDA_GENERAL_ERROR("Stochastic verification scratch buffers not allocated for cur_k");
+                }
+                if (draft_session_->GetConfig().vocab_size != target_cfg.vocab_size) {
+                    CUDA_GENERAL_ERROR("Stochastic verification needs draft and target vocabs alignment");
+                }
+                CUDA_TRY(VerifySpeculativeStepStochastic(
+                    target_session_->GetDeviceLogitsPtr(),
+                    target_cfg.vocab_size,
+                    target_cfg.vocab_size_padded,
+                    z_draft_proposals_.data(),
+                    used_ngram_step ? nullptr : d_draft_probs_.data(),
+                    /*is_ngram_draft=*/used_ngram_step,
+                    cur_k,
+                    sampling,
+                    rng_step_counter_++,
+                    d_target_probs_.data(),
+                    d_accept_flags_.data(),
+                    d_target_choices_scratch_.data(),
+                    verify_res_ptr,
+                    *stream_));
+            }
             CUDA_TRY(verify_timer_.Stop(*stream_));
 
             // SINGLE STREAM SYNCHRONIZATION FOR THE ENTIRE SPECULATIVE STEP!
@@ -431,147 +730,49 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
             const int32_t gpu_accepted = verify_res_ptr->n_accepted;
             next_bonus_token = verify_res_ptr->next_bonus_token;
 
-            for (int32_t d = 0; d < gpu_accepted; ++d) {
-                int32_t accepted_tok = verify_res_ptr->accepted_tokens[d];
-                result.output_tokens.push_back(accepted_tok);
-                pre_drafter.AppendVerifiedToken(accepted_tok);
-                n_accepted++;
-                result.accepted_tokens++;
-                if (used_ngram_step) {
-                    result.ngram_accepted_tokens++;
-                }
-                if (stop_on_eos && IsEosToken(accepted_tok)) {
-                    hit_eos = true;
-                    break;
-                }
-                if (static_cast<int32_t>(result.output_tokens.size()) >= max_new_tokens) {
-                    break;
-                }
-            }
-
-            if (n_accepted < static_cast<int32_t>(result.acceptance_histogram.size())) {
-                result.acceptance_histogram[n_accepted]++;
-            }
-            if (hit_eos) {
+            if (!CommitSpeculativeStep(gpu_accepted,
+                                       cur_k,
+                                       verify_res_ptr->accepted_tokens,
+                                       next_bonus_token,
+                                       used_ngram_step,
+                                       max_new_tokens,
+                                       stop_on_eos,
+                                       pre_drafter,
+                                       verified_kv_len,
+                                       bonus_token,
+                                       result)) {
                 break;
             }
-
-            if (static_cast<int32_t>(result.output_tokens.size()) < max_new_tokens) {
-                result.output_tokens.push_back(next_bonus_token);
-                pre_drafter.AppendVerifiedToken(next_bonus_token);
-                if (stop_on_eos && IsEosToken(next_bonus_token)) {
-                    break;
-                }
-            }
-
-            verified_kv_len += (1 + n_accepted);
-            pre_drafter.ReconcileDraftKvCursor(verified_kv_len);
         } else {
             // Standard CPU verification path
-            std::vector<int32_t> draft_proposals(cur_k);
-            if (used_ngram_step) {
-                result.ngram_steps++;
-                result.ngram_drafted_tokens += cur_k;
-                for (int32_t d = 0; d < cur_k; ++d) {
-                    draft_proposals[d] = z_draft_proposals_[d];
-                }
-            } else {
-                for (int32_t d = 0; d < cur_k; ++d) {
-                    stage_sw.Start();
-                    if (d == 0) {
-                        int32_t catchup_past_kv = pre_drafter.ConsumeDraftCatchupSlice(
-                            verified_kv_len, catchup_tokens);
-                        CUDA_TRY(draft_session_->Forward(catchup_tokens, catchup_past_kv,
-                                                         /*is_context=*/false, 1, false));
-                    } else {
-                        int32_t step_past_kv = pre_drafter.GetDraftKvCursor();
-                        CUDA_TRY(draft_session_->Forward({draft_proposals[d - 1]}, step_past_kv,
-                                                         /*is_context=*/false, 1, false));
-                        pre_drafter.AdvanceDraftKvCursor(1);
-                    }
-                    CUDA_TRY(cudaStreamSynchronize(*stream_));
-                    result.draft_forward_ms += stage_sw.StopMs();
-                    int32_t draft_out = 0;
-                    stage_sw.Start();
-                    CUDA_TRY(draft_session_->GetToken(0, draft_out, false /*use_gpu_verify*/,
-                                                      SamplingParams::Greedy(), 0ULL));
-                    result.sample_d2h_ms += stage_sw.StopMs();
-                    draft_proposals[d] = draft_out;
-                }
-            }
-            result.drafted_tokens += cur_k;
+            std::vector<int32_t> draft_proposals;
+            std::vector<std::vector<double>> draft_probs;
+            CUDA_TRY(DraftProposalsCpu(cur_k, verified_kv_len, used_ngram_step, sampling,
+                                       pre_drafter, catchup_tokens, draft_proposals, draft_probs,
+                                       stage_sw, result));
 
-            std::vector<int32_t> target_inputs(cur_k + 1);
-            target_inputs[0] = bonus_token;
-            for (int32_t d = 0; d < cur_k; ++d) {
-                target_inputs[d + 1] = draft_proposals[d];
-            }
+            std::vector<int32_t> accepted_tokens;
+            int32_t cpu_accepted = 0;
+            CUDA_TRY(VerifyProposalsCpu(cur_k, verified_kv_len, bonus_token, used_ngram_step,
+                                        sampling, draft_proposals, draft_probs,
+                                        accepted_tokens, cpu_accepted, next_bonus_token,
+                                        stage_sw, result));
 
-            stage_sw.Start();
-            CUDA_TRY(target_session_->Forward(target_inputs,
-                                              verified_kv_len,
-                                              /*is_context=*/false,
-                                              cur_k + 1,
-                                              false));
-            CUDA_TRY(cudaStreamSynchronize(*stream_));
-            result.target_forward_ms += stage_sw.StopMs();
-
-            for (int32_t d = 0; d < cur_k; ++d) {
-                int32_t target_choice = 0;
-                stage_sw.Start();
-                CUDA_TRY(target_session_->GetToken(d, target_choice, false /*use_gpu_verify*/,
-                                                   SamplingParams::Greedy(), 0ULL));
-                result.sample_d2h_ms += stage_sw.StopMs();
-
-                if (target_choice == draft_proposals[d]) {
-                    result.output_tokens.push_back(target_choice);
-                    pre_drafter.AppendVerifiedToken(target_choice);
-                    n_accepted++;
-                    result.accepted_tokens++;
-                    if (used_ngram_step) {
-                        result.ngram_accepted_tokens++;
-                    }
-                    if (stop_on_eos && IsEosToken(target_choice)) {
-                        hit_eos = true;
-                        break;
-                    }
-                    if (static_cast<int32_t>(result.output_tokens.size()) >= max_new_tokens) {
-                        break;
-                    }
-                } else {
-                    next_bonus_token = target_choice;
-                    break;
-                }
-            }
-
-            if (!hit_eos && n_accepted == cur_k &&
-                static_cast<int32_t>(result.output_tokens.size()) < max_new_tokens) {
-                stage_sw.Start();
-                CUDA_TRY(target_session_->GetToken(cur_k, next_bonus_token, false /*use_gpu_verify*/,
-                                                   SamplingParams::Greedy(), 0ULL));
-                result.sample_d2h_ms += stage_sw.StopMs();
-            }
-
-            if (n_accepted < static_cast<int32_t>(result.acceptance_histogram.size())) {
-                result.acceptance_histogram[n_accepted]++;
-            }
-            if (hit_eos) {
+            if (!CommitSpeculativeStep(cpu_accepted,
+                                       cur_k,
+                                       accepted_tokens.data(),
+                                       next_bonus_token,
+                                       used_ngram_step,
+                                       max_new_tokens,
+                                       stop_on_eos,
+                                       pre_drafter,
+                                       verified_kv_len,
+                                       bonus_token,
+                                       result)) {
                 break;
             }
-
-            if (static_cast<int32_t>(result.output_tokens.size()) < max_new_tokens) {
-                result.output_tokens.push_back(next_bonus_token);
-                pre_drafter.AppendVerifiedToken(next_bonus_token);
-                if (stop_on_eos && IsEosToken(next_bonus_token)) {
-                    break;
-                }
-            }
-
-            verified_kv_len += (1 + n_accepted);
-            pre_drafter.ReconcileDraftKvCursor(verified_kv_len);
         }
-
-        bonus_token = next_bonus_token;
+        // bonus_token = next_bonus_token;
     }
 
     result.elapsed_seconds = wall_sw.StopSeconds();

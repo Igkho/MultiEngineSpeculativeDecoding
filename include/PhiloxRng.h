@@ -1,20 +1,9 @@
 #pragma once
 
 #include <cstdint>
-
-#if defined(__CUDA_ARCH__)
-#include <cuda_runtime_api.h>
-#endif
+#include "helpers.h"
 
 namespace mespdec {
-
-#ifndef MESD_HD
-#if defined(__CUDACC__)
-#define MESD_HD __host__ __device__ __forceinline__
-#else
-#define MESD_HD inline
-#endif
-#endif
 
 struct Philox4x32State {
     uint32_t ctr[4]{};
@@ -25,7 +14,7 @@ struct Philox4x32State {
 
 namespace detail {
 
-MESD_HD void MulHiLo32(uint32_t a, uint32_t b, uint32_t& hi, uint32_t& lo) noexcept {
+CUDA_HD void MulHiLo32(uint32_t a, uint32_t b, uint32_t& hi, uint32_t& lo) noexcept {
 #if defined(__CUDA_ARCH__)
     hi = __umulhi(a, b);
     lo = a * b;
@@ -36,7 +25,7 @@ MESD_HD void MulHiLo32(uint32_t a, uint32_t b, uint32_t& hi, uint32_t& lo) noexc
 #endif
 }
 
-MESD_HD void PhiloxRound(uint32_t ctr[4], const uint32_t key[2]) noexcept {
+CUDA_HD void PhiloxRound(uint32_t ctr[4], const uint32_t key[2]) noexcept {
     constexpr uint32_t kPhiloxM0 = 0xD2511F53U;
     constexpr uint32_t kPhiloxM1 = 0xCD9E8D57U;
 
@@ -57,7 +46,7 @@ public:
     static constexpr uint32_t kW0 = 0x9E3779B9U;
     static constexpr uint32_t kW1 = 0xBB67AE85U;
 
-    MESD_HD static Philox4x32State MakeState(uint64_t seed,
+    CUDA_HD static Philox4x32State MakeState(uint64_t seed,
                                              uint64_t step_counter,
                                              int32_t row_idx,
                                              uint32_t sub_idx = 0U) noexcept {
@@ -73,7 +62,7 @@ public:
         return st;
     }
 
-    MESD_HD static float Uniform01(Philox4x32State& st) noexcept {
+    CUDA_HD static float Uniform01(Philox4x32State& st) noexcept {
         if (st.consumed >= 4U) {
             st.ctr[3] += 1U;
             GenerateBlock(st);
@@ -85,7 +74,7 @@ public:
     }
 
 private:
-    MESD_HD static void GenerateBlock(Philox4x32State& st) noexcept {
+    CUDA_HD static void GenerateBlock(Philox4x32State& st) noexcept {
         uint32_t tmp[4] = {st.ctr[0], st.ctr[1], st.ctr[2], st.ctr[3]};
         uint32_t rk[2]  = {st.key[0], st.key[1]};
 

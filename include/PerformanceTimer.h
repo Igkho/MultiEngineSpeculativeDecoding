@@ -6,8 +6,8 @@
 #include <memory>
 #include <string>
 #include <vector>
-
 #include "helpers.h"
+#include "SamplingParams.h"
 
 namespace mespdec {
 
@@ -63,6 +63,7 @@ private:
 struct GenerationResult {
     std::string mode_label;
     bool used_gpu_verify = false;
+    bool used_stochastic_cpu_fallback = false;
     int32_t prompt_tokens_count = 0;
     std::vector<int32_t> output_tokens;
 

@@ -24,9 +24,13 @@ namespace mespdec {
 #include "BlockTests.h"
 #include "PerformanceTimerTests.h"
 #include "TokenizerTests.h"
-#include "VerificationKernelsTests.h"
+#include "SamplingKernelsTests.h"
+#include "SpeculativeVerifyKernelsTests.h"
+#include "TensorPrepKernelsTests.h"
 #include "NGramPreDrafterTests.h"
 #include "SingleEngineSessionTests.h"
+#include "SpeculativeEngineTests.h"
+#include "CpuSamplingTests.h"
 
 int main(int argc, char** argv) {
     // 1. Let GTest consume its own arguments (e.g., --gtest_filter)

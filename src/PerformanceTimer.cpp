@@ -43,6 +43,9 @@ void GenerationResult::PrintReport(std::ostream& os, double baseline_tok_per_sec
     os << "  Verification Path: "
        << (used_gpu_verify ? "GPU Single-Sync Pipeline (VerificationKernels.cu + Fused Catch-up)"
                            : "CPU (Standard Host D2H Logits + std::max_element)") << "\n";
+    if (!used_gpu_verify && used_stochastic_cpu_fallback) {
+        os << "  [WARN] Stochastic CPU fallback active (use -g for single-sync GPU speed).\n";
+    }
     os << "============================================================\n";
     os << std::fixed << std::setprecision(2);
     os << "  Prompt Tokens:           " << prompt_tokens_count << "\n";

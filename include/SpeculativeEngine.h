@@ -71,6 +71,44 @@ private:
                                       bool stop_on_eos = false,
                                       bool use_gpu_verify = false,
                                       const SamplingParams& sampling = {});
+    // Shared post-verification bookkeeping for both CPU and GPU paths
+    bool CommitSpeculativeStep(int32_t n_accepted,
+                               int32_t cur_k,
+                               const int32_t* accepted_tokens,
+                               int32_t next_bonus_token,
+                               bool used_ngram_step,
+                               int32_t max_new_tokens,
+                               bool stop_on_eos,
+                               NGramPreDrafter& pre_drafter,
+                               int32_t& verified_kv_len,
+                               int32_t& out_bonus_token,
+                               GenerationResult& result);
+
+    // Draft step helper for the CPU verification path (greedy & stochastic).
+    cuda::CudaError DraftProposalsCpu(int32_t cur_k,
+                                      int32_t verified_kv_len,
+                                      bool used_ngram_step,
+                                      const SamplingParams& sampling,
+                                      NGramPreDrafter& pre_drafter,
+                                      std::vector<int32_t>& catchup_tokens,
+                                      std::vector<int32_t>& out_proposals,
+                                      std::vector<std::vector<double>>& out_draft_probs,
+                                      Stopwatch& stage_sw,
+                                      GenerationResult& result);
+
+    // Target verification helper for the CPU path; outputs accepted/bonus tokens.
+    cuda::CudaError VerifyProposalsCpu(int32_t cur_k,
+                                       int32_t verified_kv_len,
+                                       int32_t bonus_token,
+                                       bool used_ngram_step,
+                                       const SamplingParams& sampling,
+                                       const std::vector<int32_t>& draft_proposals,
+                                       const std::vector<std::vector<double>>& draft_probs,
+                                       std::vector<int32_t>& out_accepted_tokens,
+                                       int32_t& out_n_accepted,
+                                       int32_t& out_next_bonus_token,
+                                       Stopwatch& stage_sw,
+                                       GenerationResult& result);
 
     TrtLogger logger_;
     void* plugin_lib_handle_ = nullptr;
@@ -78,6 +116,12 @@ private:
     std::unique_ptr<cuda::CudaStream> stream_;
 
     uint64_t rng_step_counter_ = 0;
+
+    // Pre-allocated stochastic probability & acceptance scratch
+    cuda::Block<float, cuda::MemoryType::Device> d_draft_probs_;
+    cuda::Block<float, cuda::MemoryType::Device> d_target_probs_;
+    cuda::Block<uint32_t, cuda::MemoryType::Device> d_accept_flags_;
+    int32_t prob_vocab_size_ = 0;
 
     // Shared execution context scratchpad used by both Draft and Target engines
     cuda::Block<uint8_t, cuda::MemoryType::Device> d_shared_workspace_;

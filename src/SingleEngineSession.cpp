@@ -1,4 +1,6 @@
 #include "SingleEngineSession.h"
+#include "CpuSampling.h"
+#include "PhiloxRng.h"
 
 #include <algorithm>
 #include <fcntl.h>
@@ -11,7 +13,6 @@
 #include <unistd.h>
 #include <nlohmann/json.hpp>
 #include <cmath>
-#include "PhiloxRng.h"
 #include <cfloat>
 
 using namespace cuda;
@@ -278,7 +279,6 @@ CudaError SingleEngineSession::Initialize(nvinfer1::IRuntime* runtime,
     }
     cfg_.vocab_size = std::min(cfg_.vocab_size, 151665);
 
-    h_probs_scratch_.resize(static_cast<size_t>(cfg_.vocab_size));
     h_logits_scratch_.resize(static_cast<size_t>(cfg_.max_draft_len + 1) * cfg_.vocab_size_padded);
 
     std::cout << "[EngineInit] Loading " << engine_path.string() << "\n"
@@ -506,6 +506,38 @@ CudaError SingleEngineSession::EnqueueArgMaxAndPrepareNextDraft(int32_t logit_ro
     return CudaError();
 }
 
+CudaError SingleEngineSession::EnqueueSampleAndPrepareNextDraft(int32_t logit_row,
+                                                                const SamplingParams& params,
+                                                                uint64_t step_counter,
+                                                                int32_t row_idx,
+                                                                int32_t* out_token_ptr,
+                                                                float* d_draft_probs_ptr,
+                                                                int32_t next_past_kv_len,
+                                                                int32_t next_ctx_len) {
+    const float* row_ptr = d_logits_.data() +
+                           static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
+    float* out_probs_row = d_draft_probs_ptr +
+                                 static_cast<size_t>(row_idx) * cfg_.vocab_size;
+    CUDA_TRY(SampleAndPrepareDraft(row_ptr,
+                                   cfg_.vocab_size,
+                                   params,
+                                   step_counter,
+                                   row_idx,
+                                   out_token_ptr,
+                                   out_probs_row,
+                                   next_past_kv_len,
+                                   next_past_kv_len + 1,
+                                   next_ctx_len,
+                                   d_input_ids_.data(),
+                                   d_position_ids_.data(),
+                                   d_last_token_ids_.data(),
+                                   d_sequence_length_.data(),
+                                   d_context_lengths_.data(),
+                                   stream_));
+
+    return CudaError();
+}
+
 CudaError SingleEngineSession::ForwardPreparedDraftStep(int32_t past_kv_len) {
     h_request_types_[0]   = 1;
     h_past_kv_lengths_[0] = past_kv_len;
@@ -705,136 +737,13 @@ cuda::CudaError SingleEngineSession::SampleTokenCpu(int32_t logit_row,
     if (row_offset + vocab_n > h_logits_scratch_.size()) {
         CUDA_GENERAL_ERROR("logit_row or vocab_size out of bounds in SampleToken");
     }
-    if (h_probs_scratch_.size() < vocab_n) {
-        h_probs_scratch_.resize(vocab_n);
-    }
-
-    const float inv_temp = 1.0f / sampling.temperature;
+    // Delegate temperature/top_k/softmax/top_p/renorm to shared CpuSampling module.
     const float* row = h_logits_scratch_.data() + row_offset;
+    const CpuFilteredDist dist = ComputeCpuFilteredProbs(row, cfg_.vocab_size, sampling);
 
-    // 1. Sanitize logits & locate deterministic argmax (lowest index on tie)
-    float max_scaled = -FLT_MAX;
-    int32_t argmax_idx = 0;
-    for (size_t i = 0; i < vocab_n; ++i) {
-        const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
-        const float scaled = v * inv_temp;
-        if (scaled > max_scaled || (scaled == max_scaled && static_cast<int32_t>(i) < argmax_idx)) {
-            max_scaled = scaled;
-            argmax_idx = static_cast<int32_t>(i);
-        }
-    }
-
-    // 2. Optional top_k mask (applied before softmax/top_p, matching Phase 2 GPU order)
-    std::vector<uint8_t> keep_mask(vocab_n, 1U);
-    if (sampling.top_k > 0 && static_cast<size_t>(sampling.top_k) < vocab_n) {
-        const size_t k = static_cast<size_t>(sampling.top_k);
-        std::vector<int32_t> indices(vocab_n);
-        std::iota(indices.begin(), indices.end(), 0);
-
-        std::nth_element(
-            indices.begin(),
-            indices.begin() + static_cast<std::ptrdiff_t>(k),
-            indices.end(),
-            [&](int32_t a, int32_t b) {
-                const float sa = std::isfinite(row[a]) ? (row[a] * inv_temp) : -FLT_MAX;
-                const float sb = std::isfinite(row[b]) ? (row[b] * inv_temp) : -FLT_MAX;
-                if (sa != sb) return sa > sb;
-                return a < b;
-            });
-
-        std::fill(keep_mask.begin(), keep_mask.end(), 0U);
-        for (size_t i = 0; i < k; ++i) {
-            keep_mask[static_cast<size_t>(indices[i])] = 1U;
-        }
-    }
-
-    // 3. Softmax over top_k-filtered logits
-    double sum_exp = 0.0;
-    for (size_t i = 0; i < vocab_n; ++i) {
-        if (!keep_mask[i]) {
-            h_probs_scratch_[i] = 0.0;
-            continue;
-        }
-        const float v = std::isfinite(row[i]) ? row[i] : -FLT_MAX;
-        const float scaled = v * inv_temp;
-        const double e = std::isfinite(max_scaled)
-                             ? std::exp(static_cast<double>(scaled - max_scaled))
-                             : 0.0;
-        h_probs_scratch_[i] = e;
-        sum_exp += e;
-    }
-
-    if (!(sum_exp > 0.0) || !std::isfinite(sum_exp)) {
-        out_token = argmax_idx;
-        return CudaError();
-    }
-
-    for (size_t i = 0; i < vocab_n; ++i) {
-        h_probs_scratch_[i] /= sum_exp;
-    }
-
-    // 4. Optional top_p (nucleus) truncation (always retaining argmax_idx)
-    const float top_p = (sampling.top_p <= 0.0f || sampling.top_p > 1.0f) ? 1.0f : sampling.top_p;
-    if (top_p < 1.0f) {
-        std::vector<int32_t> order(vocab_n);
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-            const double pa = h_probs_scratch_[static_cast<size_t>(a)];
-            const double pb = h_probs_scratch_[static_cast<size_t>(b)];
-            if (pa != pb) return pa > pb;
-            return a < b;
-        });
-
-        double cum_prob = 0.0;
-        size_t cutoff_pos = 0;
-        for (; cutoff_pos < order.size(); ++cutoff_pos) {
-            const size_t idx = static_cast<size_t>(order[cutoff_pos]);
-            cum_prob += h_probs_scratch_[idx];
-            if (cum_prob >= static_cast<double>(top_p)) {
-                ++cutoff_pos;
-                break;
-            }
-        }
-
-        std::vector<uint8_t> nucleus_keep(vocab_n, 0U);
-        for (size_t i = 0; i < cutoff_pos; ++i) {
-            nucleus_keep[static_cast<size_t>(order[i])] = 1U;
-        }
-        nucleus_keep[static_cast<size_t>(argmax_idx)] = 1U;
-
-        double renorm_sum = 0.0;
-        for (size_t i = 0; i < vocab_n; ++i) {
-            if (!nucleus_keep[i]) {
-                h_probs_scratch_[i] = 0.0;
-            }
-            renorm_sum += h_probs_scratch_[i];
-        }
-
-        if (renorm_sum > 0.0 && std::isfinite(renorm_sum)) {
-            for (size_t i = 0; i < vocab_n; ++i) {
-                h_probs_scratch_[i] /= renorm_sum;
-            }
-        } else {
-            std::fill(h_probs_scratch_.begin(), h_probs_scratch_.end(), 0.0);
-            h_probs_scratch_[static_cast<size_t>(argmax_idx)] = 1.0;
-        }
-    }
-
-    // 5. Shared Philox4x32-10 inverse-CDF draw
-    Philox4x32State rng = Philox4x32::MakeState(
-        sampling.seed, step_counter, logit_row, /*sub_idx=*/0U);
-    const double u = static_cast<double>(Philox4x32::Uniform01(rng));
-
-    double cdf = 0.0;
-    int32_t chosen = argmax_idx;
-    for (size_t i = 0; i < vocab_n; ++i) {
-        cdf += h_probs_scratch_[i];
-        if (u <= cdf) {
-            chosen = static_cast<int32_t>(i);
-            break;
-        }
-    }
-    out_token = chosen;
+    // Delegate inverse-CDF draw to shared Philox4x32-10 helper.
+    out_token = SampleFromProbsPhilox(
+        dist.probs, sampling.seed, step_counter, logit_row, /*sub_idx=*/0U, dist.argmax);
     return CudaError();
 }
 

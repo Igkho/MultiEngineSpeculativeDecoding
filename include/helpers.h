@@ -9,6 +9,14 @@
 #include <memory>
 #include <type_traits>
 
+#ifndef CUDA_HD
+#if defined(__CUDACC__)
+#define CUDA_HD __host__ __device__ __forceinline__
+#else
+#define CUDA_HD inline
+#endif
+#endif
+
 namespace cuda {
 
 static inline std::string ErrorSource(const char *file, int line) {

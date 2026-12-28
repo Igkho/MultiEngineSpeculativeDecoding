@@ -108,6 +108,15 @@ public:
     // by EnqueueArgMaxAndPrepareNextDraft.
     cuda::CudaError ForwardPreparedDraftStep(int32_t past_kv_len);
 
+    cuda::CudaError EnqueueSampleAndPrepareNextDraft(int32_t logit_row,
+                                                     const SamplingParams& params,
+                                                     uint64_t step_counter,
+                                                     int32_t row_idx,
+                                                     int32_t* out_token_ptr,
+                                                     float* d_draft_probs_ptr,
+                                                     int32_t next_past_kv_len,
+                                                     int32_t next_ctx_len);
+
     // Enqueues GPU stochastic sampling writing the selected token ID directly into d_out_token
     // without calling cudaStreamSynchronize.
     cuda::CudaError EnqueueSampleToDevice(int32_t logit_row,
@@ -170,7 +179,6 @@ private:
     std::unique_ptr<nvinfer1::ICudaEngine> engine_;
     std::unique_ptr<nvinfer1::IExecutionContext> context_;
 
-    std::vector<double> h_probs_scratch_;
     std::vector<float>  h_logits_scratch_;
 
     // --- Contiguous Paged KV Cache Pool in VRAM (FP16 stored as uint16_t) ---

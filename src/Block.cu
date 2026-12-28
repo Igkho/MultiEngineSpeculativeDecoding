@@ -310,6 +310,7 @@ template class Block<double>;
 template class Block<float>;
 template class Block<int32_t>;
 template class Block<int64_t>;
+template class Block<uint32_t>;
 template class Block<uint16_t>;
 template class Block<uint8_t>;
 
