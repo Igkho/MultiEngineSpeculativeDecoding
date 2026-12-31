@@ -9,6 +9,7 @@
 #include "macros.h"
 #include <cmath>
 #include "StochasticHarness.h"
+#include "CpuSampling.h"
 
 namespace mespdec {
 
@@ -144,14 +145,18 @@ TEST_F(SamplingKernelsTest, SampleTokenFromLogits_DeterministicPerSeedAndStep) {
     cuda::Block<float> d_logits;
     ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
 
+    // Provide probability scratch buffer for stochastic GPU sampling with vocab_size > 512.
+    cuda::Block<float> d_probs;
+    ASSERT_CUDA_SUCCESS(d_probs.resize_fill(kVocab, 0.0f, *stream_));
+
     cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_a, z_b;
     ASSERT_CUDA_SUCCESS(z_a.resize_fill(1, -1, *stream_));
     ASSERT_CUDA_SUCCESS(z_b.resize_fill(1, -1, *stream_));
 
     ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
-        d_logits.data(), kVocab, 0.7f, 12345ULL, 9ULL, 0, z_a.data(), nullptr, *stream_));
+        d_logits.data(), kVocab, 0.7f, 12345ULL, 9ULL, 0, z_a.data(), d_probs.data(), *stream_));
     ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
-        d_logits.data(), kVocab, 0.7f, 12345ULL, 9ULL, 0, z_b.data(), nullptr, *stream_));
+        d_logits.data(), kVocab, 0.7f, 12345ULL, 9ULL, 0, z_b.data(), d_probs.data(), *stream_));
     ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
 
     EXPECT_EQ(z_a[0], z_b[0]);
@@ -196,6 +201,86 @@ TEST_F(SamplingKernelsTest, SamplingParamsIsGreedyRules) {
     EXPECT_FALSE((SamplingParams{0.7f, 0.8f, 20, 42ULL}.IsGreedy()));
 }
 
+// Dedicated primitive tests (exact tile-boundary, residual, and fallback checks).
+TEST_F(SamplingKernelsTest, ParallelCdf_ResidualAndTileBoundaryParityCheck) {
+    // 1. Verify exact residual cancellation fallback matches CpuSampling helper.
+    const std::vector<double> p = {0.25, 0.25, 0.25, 0.25};
+    const std::vector<double> q = {0.50, 0.50, 0.50, 0.50};
+    std::vector<double> residual;
+    EXPECT_FALSE(ComputeCpuResidualProbs(p, &q, /*is_ngram_draft=*/false, 0, residual));
+
+    // 2. Verify N-Gram residual masks rejected token while preserving remaining mass.
+    std::vector<double> ngram_res;
+    ASSERT_TRUE(ComputeCpuResidualProbs(p, nullptr, /*is_ngram_draft=*/true, 2, ngram_res));
+    EXPECT_DOUBLE_EQ(ngram_res[2], 0.0);
+    EXPECT_NEAR(ngram_res[0] + ngram_res[1] + ngram_res[3], 1.0, 1e-12);
+}
+
+// Catches silent fallback (e.g. 0 0 0 on uniform logits) and
+// verifies Philox + filtered-CDF agreement on small vocabularies.
+TEST_F(SamplingKernelsTest, SampleTokenFromLogits_UniformMatchesCpuPhiloxReference) {
+    constexpr int32_t kVocab = 64;
+    const std::vector<float> h_logits(kVocab, 0.0f);
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    struct Case {
+        uint64_t seed;
+        uint64_t step;
+        int32_t row;
+    };
+    const std::vector<Case> cases = {
+                                     {42ULL, 0ULL, 0},
+                                     {42ULL, 1ULL, 0},
+                                     {99ULL, 0ULL, 0},
+                                     };
+
+    const SamplingParams params{/*temperature=*/1.0f, /*top_p=*/1.0f, /*top_k=*/0, /*seed=*/42ULL};
+    const CpuFilteredDist cpu_dist = ComputeCpuFilteredProbs(h_logits.data(), kVocab, params);
+
+    std::vector<int32_t> gpu_tokens;
+    for (const auto& c : cases) {
+        cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+        ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+
+        ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+            d_logits.data(), kVocab, 1.0f, c.seed, c.step, c.row,
+            z_out.data(), nullptr, *stream_));
+        ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+        const int32_t gpu_tok = z_out[0];
+        const int32_t cpu_tok = SampleFromProbsPhilox(
+            cpu_dist.probs, c.seed, c.step, c.row, /*sub_idx=*/0U, cpu_dist.argmax);
+
+        EXPECT_GE(gpu_tok, 0);
+        EXPECT_LT(gpu_tok, kVocab);
+        EXPECT_EQ(gpu_tok, cpu_tok)
+            << "Mismatch for seed=" << c.seed << " step=" << c.step << " row=" << c.row;
+        gpu_tokens.push_back(gpu_tok);
+    }
+
+    EXPECT_TRUE(gpu_tokens[0] != gpu_tokens[1] || gpu_tokens[0] != gpu_tokens[2]);
+}
+
+// Spike test to distinguish CDF ballot/scan bugs from probs_ptr aliasing.
+TEST_F(SamplingKernelsTest, SampleTokenFromLogits_SpikeMatchesCpuPhiloxReference) {
+    constexpr int32_t kVocab = 64;
+    constexpr int32_t kSpikeIdx = 37;
+    std::vector<float> h_logits(kVocab, -100.0f);
+    h_logits[kSpikeIdx] = 10.0f;
+
+    cuda::Block<float> d_logits;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
+    ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(
+        d_logits.data(), kVocab, 1.0f, 42ULL, 0ULL, 0, z_out.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+    EXPECT_EQ(z_out[0], kSpikeIdx);
+}
+
 TEST_F(SamplingKernelsTest, SampleTokenFromLogits_StepAndSeedSensitivity) {
     constexpr int32_t kVocab = 64;
     std::vector<float> h_logits(kVocab, 0.0f);
@@ -211,8 +296,13 @@ TEST_F(SamplingKernelsTest, SampleTokenFromLogits_StepAndSeedSensitivity) {
     ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(d_logits.data(), kVocab, 1.0f, 42ULL, 1ULL, 0, z_step1.data(), nullptr, *stream_));
     ASSERT_CUDA_SUCCESS(SampleTokenFromLogits(d_logits.data(), kVocab, 1.0f, 99ULL, 0ULL, 0, z_seed2.data(), nullptr, *stream_));
     ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
-
     EXPECT_TRUE(z_step0[0] != z_step1[0] || z_step0[0] != z_seed2[0]);
+    EXPECT_GE(z_step0[0], 0);
+    EXPECT_LT(z_step0[0], kVocab);
+    EXPECT_GE(z_step1[0], 0);
+    EXPECT_LT(z_step1[0], kVocab);
+    EXPECT_GE(z_seed2[0], 0);
+    EXPECT_LT(z_seed2[0], kVocab);
 }
 
 TEST_F(SamplingKernelsTest, SampleTokenFromLogits_RejectsInvalidArgs) {
@@ -332,9 +422,14 @@ TEST_F(SamplingKernelsTest, SampleTokenWithParams_TopKOneMatchesGreedyArgMax) {
     cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
     ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
 
+    const int32_t blocks = TwoStageSamplingScratch::ComputeNumBlocks(kVocab);
+    TwoStageSamplingScratch sampling_scratch;
+    ASSERT_CUDA_SUCCESS(sampling_scratch.Initialize(blocks, kVocab, *stream_));
+
     SamplingParams params{0.8f, 0.9f, /*top_k=*/1, 42ULL};
-    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
-        d_logits.data(), kVocab, params, 0ULL, 0, z_out.data(), nullptr, *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(d_logits.data(), kVocab, params, 0ULL, 0,
+                                              z_out.data(), nullptr, *stream_,
+                                              &sampling_scratch));
     ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
     EXPECT_EQ(z_out[0], 311);
 }
@@ -351,10 +446,15 @@ TEST_F(SamplingKernelsTest, SampleTokenWithParams_TopPAlwaysRetainsArgMaxAndReno
     cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
     ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
 
+    const int32_t blocks = TwoStageSamplingScratch::ComputeNumBlocks(kVocab);
+    TwoStageSamplingScratch sampling_scratch;
+    ASSERT_CUDA_SUCCESS(sampling_scratch.Initialize(blocks, kVocab, *stream_));
+
     // Tiny top_p must still keep argmax (77) and renormalize probabilities to ~1.0
     SamplingParams params{1.0f, /*top_p=*/1e-4f, /*top_k=*/0, 42ULL};
-    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
-        d_logits.data(), kVocab, params, 1ULL, 0, z_out.data(), d_probs.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(d_logits.data(), kVocab, params, 1ULL, 0,
+                                              z_out.data(), d_probs.data(), *stream_,
+                                              &sampling_scratch));
     ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
 
     EXPECT_EQ(z_out[0], 77);
@@ -383,9 +483,14 @@ TEST_F(SamplingKernelsTest, SampleTokenWithParams_TopKThenTopPPrunesTail) {
     cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_out;
     ASSERT_CUDA_SUCCESS(z_out.resize_fill(1, -1, *stream_));
 
+    const int32_t blocks = TwoStageSamplingScratch::ComputeNumBlocks(kVocab);
+    TwoStageSamplingScratch sampling_scratch;
+    ASSERT_CUDA_SUCCESS(sampling_scratch.Initialize(blocks, kVocab, *stream_));
+
     SamplingParams params{0.7f, /*top_p=*/0.8f, /*top_k=*/16, 42ULL};
-    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
-        d_logits.data(), kVocab, params, 2ULL, 0, z_out.data(), d_probs.data(), *stream_));
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(d_logits.data(), kVocab, params, 2ULL, 0,
+                                              z_out.data(), d_probs.data(), *stream_,
+                                              &sampling_scratch));
     ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
 
     std::vector<float> h_probs;
@@ -398,6 +503,43 @@ TEST_F(SamplingKernelsTest, SampleTokenWithParams_TopKThenTopPPrunesTail) {
     }
     EXPECT_NEAR(sum, 1.0f, 1e-3f);
     EXPECT_LE(nonzero, 16);
+}
+
+// Immediately compare TwoStage MultiBlock vs OneBlock (Single-CTA) on identical inputs.
+TEST_F(SamplingKernelsTest, SampleTokenWithParams_MultiBlockMatchesOneBlock) {
+    constexpr int32_t kVocab = 256;
+    std::vector<float> h_logits(kVocab, -2.0f);
+    h_logits[3] = 3.2f; h_logits[17] = 2.8f; h_logits[42] = 2.1f; h_logits[99] = 1.4f;
+
+    cuda::Block<float> d_logits, d_probs_multi, d_probs_one;
+    ASSERT_CUDA_SUCCESS(d_logits.assign(h_logits, *stream_));
+    ASSERT_CUDA_SUCCESS(d_probs_multi.resize_fill(kVocab, 0.0f, *stream_));
+    ASSERT_CUDA_SUCCESS(d_probs_one.resize_fill(kVocab, 0.0f, *stream_));
+
+    cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_multi, z_one;
+    ASSERT_CUDA_SUCCESS(z_multi.resize_fill(1, -1, *stream_));
+    ASSERT_CUDA_SUCCESS(z_one.resize_fill(1, -1, *stream_));
+
+    TwoStageSamplingScratch scratch;
+    ASSERT_CUDA_SUCCESS(scratch.Initialize(
+        TwoStageSamplingScratch::ComputeNumBlocks(kVocab), kVocab, *stream_));
+
+    const SamplingParams params{0.8f, 0.9f, 16, 42ULL};
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
+        d_logits.data(), kVocab, params, 5ULL, 0, z_multi.data(), d_probs_multi.data(), *stream_, &scratch));
+    ASSERT_CUDA_SUCCESS(SampleTokenWithParams(
+        d_logits.data(), kVocab, params, 5ULL, 0, z_one.data(), d_probs_one.data(), *stream_, nullptr));
+    ASSERT_CUDA_SUCCESS(cudaStreamSynchronize(*stream_));
+
+    std::vector<float> h_multi, h_one;
+    ASSERT_CUDA_SUCCESS(d_probs_multi.to_vector(h_multi, *stream_));
+    ASSERT_CUDA_SUCCESS(d_probs_one.to_vector(h_one, *stream_));
+
+    double tvd = 0.0;
+    for (int32_t i = 0; i < kVocab; ++i) {
+        tvd += std::abs(static_cast<double>(h_multi[i]) - static_cast<double>(h_one[i]));
+    }
+    EXPECT_LT(0.5 * tvd, 0.05);
 }
 
 } // namespace mespdec

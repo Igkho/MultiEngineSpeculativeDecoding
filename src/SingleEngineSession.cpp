@@ -389,6 +389,8 @@ CudaError SingleEngineSession::Initialize(nvinfer1::IRuntime* runtime,
 
     // Output logits buffer: up to (max_draft_len + 1) rows of vocab_size_padded FP32 floats
     CUDA_TRY(d_logits_.resize(static_cast<size_t>(max_verify_tokens) * cfg_.vocab_size_padded, stream_));
+    // Pre-allocate single-row probability scratch for GPU stochastic sampling.
+    CUDA_TRY(d_sample_probs_scratch_.resize(static_cast<size_t>(cfg_.vocab_size), stream_));
     // Allocate ZeroCopy slot for GPU ArgMax
     CUDA_TRY(z_argmax_token_.resize(1, stream_));
 
@@ -444,6 +446,10 @@ CudaError SingleEngineSession::Initialize(nvinfer1::IRuntime* runtime,
 
     last_num_tokens_ = -1;
     last_num_logits_ = -1;
+
+    const int32_t vocab = cfg_.vocab_size;
+    const int32_t blocks = TwoStageSamplingScratch::ComputeNumBlocks(vocab);
+    CUDA_TRY(sampling_scratch_.Initialize(blocks, vocab, stream_));
 
     // Ensure all async initialization fills/copies on stream_ finish before first enqueue
     CUDA_TRY(cudaStreamSynchronize(stream_));
@@ -513,7 +519,9 @@ CudaError SingleEngineSession::EnqueueSampleAndPrepareNextDraft(int32_t logit_ro
                                                                 int32_t* out_token_ptr,
                                                                 float* d_draft_probs_ptr,
                                                                 int32_t next_past_kv_len,
-                                                                int32_t next_ctx_len) {
+                                                                int32_t next_ctx_len,
+                                                                TwoStageSamplingScratch* scratch,
+                                                                bool prepare_next_step) {
     const float* row_ptr = d_logits_.data() +
                            static_cast<size_t>(logit_row) * cfg_.vocab_size_padded;
     float* out_probs_row = d_draft_probs_ptr +
@@ -533,7 +541,9 @@ CudaError SingleEngineSession::EnqueueSampleAndPrepareNextDraft(int32_t logit_ro
                                    d_last_token_ids_.data(),
                                    d_sequence_length_.data(),
                                    d_context_lengths_.data(),
-                                   stream_));
+                                   stream_,
+                                   scratch,
+                                   prepare_next_step));
 
     return CudaError();
 }
@@ -721,7 +731,8 @@ CudaError SingleEngineSession::EnqueueSampleToDevice(int32_t logit_row,
                                    logit_row,
                                    d_out_token,
                                    out_probs,
-                                   stream_));
+                                   stream_,
+                                   &sampling_scratch_));
 
     return CudaError();
 }
@@ -760,7 +771,7 @@ CudaError SingleEngineSession::SampleToken(int32_t logit_row,
     }
     if (use_gpu) {
         CUDA_TRY(EnqueueSampleToDevice(logit_row, z_argmax_token_.data(),
-                                       sampling, step_counter, nullptr));
+                                       sampling, step_counter, d_sample_probs_scratch_.data()));
         CUDA_TRY(cudaStreamSynchronize(stream_));
         out_token = z_argmax_token_[0];
         return CudaError();
@@ -780,7 +791,7 @@ CudaError SingleEngineSession::GetToken(int32_t logit_row,
     if (sampling.IsGreedy()) {
         if (use_gpu) {
             CUDA_TRY(EnqueueSampleToDevice(logit_row, z_argmax_token_.data(),
-                                           sampling, step_counter, nullptr));
+                                           sampling, step_counter, d_sample_probs_scratch_.data()));
             CUDA_TRY(cudaStreamSynchronize(stream_));
             out_token = z_argmax_token_[0];
             return CudaError();

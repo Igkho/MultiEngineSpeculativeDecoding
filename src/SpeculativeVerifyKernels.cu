@@ -64,7 +64,7 @@ __global__ void ResolveAndSampleBonusKernel(int32_t vocab_size,
                                             uint64_t step_counter,
                                             SpeculativeVerifyResult* __restrict__ out_result) {
     __shared__ float s_warp_sum[kMaxWarpsPerBlock];
-    __shared__ float s_total_mass;
+    __shared__ float s_tile_cdf[256]; // Shared tile-CDF scratch for parallel inverse-CDF over vocabulary.
     __shared__ int32_t s_rejected_idx;
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -84,67 +84,29 @@ __global__ void ResolveAndSampleBonusKernel(int32_t vocab_size,
     const int32_t r = s_rejected_idx;
 
     const float* p_row = d_target_probs + static_cast<size_t>(r) * vocab_size;
-    const float* q_row = (!is_ngram_draft && r < cur_k)
+    // Avoid redundant q_row lookup when r == cur_k (bonus-only row).
+    const float* q_row = (!is_ngram_draft && r < cur_k && d_draft_probs != nullptr)
                              ? (d_draft_probs + static_cast<size_t>(r) * vocab_size)
                              : nullptr;
     const int32_t rejected_tok = (r < cur_k) ? d_draft_proposals[r] : -1;
 
-    // Residual mass w(x) = max(0, p(x) - q(x)) if r < cur_k (or p(x) for r == cur_k)
-    float local_sum = 0.0f;
-    for (int32_t col = tid; col < vocab_size; col += kArgMaxBlockThreads) {
-        float w = p_row[col];
-        if (r < cur_k) {
-            if (is_ngram_draft) {
-                w = (static_cast<int32_t>(col) == rejected_tok) ? 0.0f : w;
-            } else {
-                w = fmaxf(0.0f, w - q_row[col]);
-            }
-        }
-        local_sum += w;
-    }
-    local_sum = WarpReduceSum(local_sum);
-    if (lane == 0) s_warp_sum[wid] = local_sum;
-    __syncthreads();
-    if (wid == 0) {
-        float s = (lane < kMaxWarpsPerBlock) ? s_warp_sum[lane] : 0.0f;
-        s = WarpReduceSum(s);
-        if (lane == 0) s_total_mass = s;
-    }
-    __syncthreads();
+    // Generate deterministic Philox uniform on lvalue state for inverse-CDF sampling.
+    Philox4x32State rng = Philox4x32::MakeState(params.seed, step_counter, r, 2U);
+    const float u = Philox4x32::Uniform01(rng);
 
+    // Parallel block - CDF sampling.
+    const int32_t bonus = SampleInverseCdfParallelDevice(
+        p_row,
+        q_row,
+        /*use_residual=*/(r < cur_k),
+        is_ngram_draft,
+        rejected_tok,
+        vocab_size,
+        u,
+        vocab_size - 1,
+        s_warp_sum,
+        s_tile_cdf);
     if (tid == 0) {
-        Philox4x32State rng = Philox4x32::MakeState(params.seed, step_counter, r, 2U);
-        const float u = Philox4x32::Uniform01(rng);
-        int32_t bonus = vocab_size - 1;
-
-        if (r == cur_k || s_total_mass <= 1e-7f) {
-            // Sample directly from p_r (bonus row or FP32 cancellation fallback)
-            float cdf = 0.0f;
-            for (int32_t col = 0; col < vocab_size; ++col) {
-                cdf += p_row[col];
-                if (u <= cdf) {
-                    bonus = col;
-                    break;
-                }
-            }
-        } else {
-            const float target_u = u * s_total_mass;
-            float cdf = 0.0f;
-            for (int32_t col = 0; col < vocab_size; ++col) {
-                float w = p_row[col];
-                if (is_ngram_draft) {
-                    w = (col == rejected_tok) ? 0.0f : w;
-                } else {
-                    w = fmaxf(0.0f, w - q_row[col]);
-                }
-                cdf += w;
-                if (target_u <= cdf) {
-                    bonus = col;
-                    break;
-                }
-            }
-        }
-
         out_result->n_accepted = r;
         out_result->next_bonus_token = bonus;
         for (int32_t i = 0; i < r; ++i) {

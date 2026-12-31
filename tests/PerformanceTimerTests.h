@@ -74,4 +74,25 @@ TEST(PerformanceTimerTest, GenerationResultFormatsTelemetryReport) {
     EXPECT_NE(report.find("[5 accepted]:    1 steps (100.00%)"), std::string::npos);
 }
 
+// Verifies ElapsedMs(sync_event=true) safely waits on an in-flight stream.
+TEST(PerformanceTimerTest, GpuTimerElapsedMsWithSyncEventWaitsForStream) {
+    std::unique_ptr<cuda::CudaStream> stream;
+    ASSERT_CUDA_SUCCESS(cuda::CudaStream::Create(stream, cudaStreamNonBlocking));
+
+    GpuTimer timer;
+    ASSERT_CUDA_SUCCESS(timer.Initialize());
+
+    cuda::Block<int32_t> dummy;
+    ASSERT_CUDA_SUCCESS(dummy.resize(1024 * 1024, *stream));
+
+    ASSERT_CUDA_SUCCESS(timer.Start(*stream));
+    ASSERT_CUDA_SUCCESS(dummy.fill(7, *stream));
+    ASSERT_CUDA_SUCCESS(timer.Stop(*stream));
+
+    // Deliberately omit cudaStreamSynchronize(*stream) before ElapsedMs(..., true).
+    float elapsed_ms = -1.0f;
+    ASSERT_CUDA_SUCCESS(timer.ElapsedMs(elapsed_ms, /*sync_event=*/true));
+    EXPECT_GE(elapsed_ms, 0.0f);
+}
+
 } // namespace mespdec

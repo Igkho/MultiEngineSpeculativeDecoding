@@ -3,6 +3,8 @@
 #include <cstdint>
 #include "helpers.h"
 
+namespace mespdec {
+
 // Unified sampling configuration for greedy and stochastic GPU decoding.
 // When IsGreedy() is true, callers keep the legacy ArgMax fast path bit-exact.
 // Filtering order (when stochastic): 1) top_k (if > 0), 2) top_p (if < 1.0f), then renormalize.
@@ -20,3 +22,5 @@ struct SamplingParams {
         return SamplingParams{0.0f, 1.0f, 1, seed};
     }
 };
+
+}

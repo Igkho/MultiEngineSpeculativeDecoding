@@ -16,6 +16,7 @@
 #include "Block.h"
 #include "VerificationKernels.h"
 #include "helpers.h"
+#include "TwoStageSamplingScratch.h"
 
 namespace mespdec {
 
@@ -115,7 +116,9 @@ public:
                                                      int32_t* out_token_ptr,
                                                      float* d_draft_probs_ptr,
                                                      int32_t next_past_kv_len,
-                                                     int32_t next_ctx_len);
+                                                     int32_t next_ctx_len,
+                                                     TwoStageSamplingScratch* scratch = nullptr,
+                                                     bool prepare_next_step = true);
 
     // Enqueues GPU stochastic sampling writing the selected token ID directly into d_out_token
     // without calling cudaStreamSynchronize.
@@ -142,8 +145,15 @@ public:
     int32_t GetMaxProfile0Tokens() const noexcept { return max_profile0_tokens_; }
     bool HasPositionIds() const noexcept { return has_position_ids_; }
     size_t GetBoundInputCount() const noexcept { return bound_input_count_; }
-    const std::vector<std::string>& GetUnboundInputNames() const noexcept { return unbound_input_names_; }
-
+    const std::vector<std::string>& GetUnboundInputNames() const noexcept {
+        return unbound_input_names_;
+    }
+    float *GetSampleProbsScratch() {
+        return d_sample_probs_scratch_.data();
+    }
+    TwoStageSamplingScratch *GetSamplingScratch() {
+        return &sampling_scratch_;
+    }
 private:
     // CPU counterpart to EnqueueSampleToDevice: copies logit_row to host scratch,
     // applies temperature / top_k / top_p / Philox4x32 CDF, and writes out_token.
@@ -181,6 +191,9 @@ private:
 
     std::vector<float>  h_logits_scratch_;
 
+    // Pre-allocated 2-stage multi-block sampling scratch (initialized once).
+    TwoStageSamplingScratch sampling_scratch_;
+
     // --- Contiguous Paged KV Cache Pool in VRAM (FP16 stored as uint16_t) ---
     cuda::Block<uint16_t> d_kv_cache_pool_;
 
@@ -207,7 +220,8 @@ private:
 
     // --- 1 GPU Device Output Tensor (FP32 Logits) ---
     cuda::Block<float> d_logits_;
-
+    // Scratch buffer so GPU stochastic sampling never passes out_probs == nullptr for large vocabs.
+    cuda::Block<float> d_sample_probs_scratch_;
     // ZeroCopy mapped 1-element buffer for synchronous single-row GPU ArgMax output
     cuda::Block<int32_t, cuda::MemoryType::ZeroCopy> z_argmax_token_;
 };

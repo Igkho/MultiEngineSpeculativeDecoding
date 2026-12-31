@@ -10,9 +10,9 @@
 
 ---
 
-A bare-metal **C++17 / CUDA** speculative decoding runtime that orchestrates two independent **TensorRT-LLM** engines (`Draft` + `Target`) alongside a zero-allocation **CPU Prompt-Lookup (N-Gram) Pre-Drafter** and custom **CUDA verification kernels**. Built directly on top of TensorRT's `nvinfer1::IExecutionContext::enqueueV3` API without Python runtime overhead or black-box serving wrappers.
+A bare-metal **C++17 / CUDA** speculative decoding runtime that orchestrates two independent **TensorRT-LLM** engines (`Draft` + `Target`) alongside a zero-allocation **CPU Prompt-Lookup (N-Gram) Pre-Drafter** and custom **CUDA verification & stochastic sampling kernels**. Built directly on top of TensorRT's `nvinfer1::IExecutionContext::enqueueV3` API without Python runtime overhead or black-box serving wrappers.
 
-Designed and validated across both discrete PCIe GPUs (**RTX 3060 Ti 8 GB, x86_64, TRT-LLM 1.2.0**) and Unified Memory edge silicon (**NVIDIA Jetson Orin Nano Super 8 GB UMA, aarch64, TRT-LLM 0.12.0**), achieving **2.07x end-to-end speedup (50 tok/s)** on Jetson and **1.99x (205 tok/s)** on desktop with **bit-exact greedy output** matching Target-only autoregressive decoding.
+Designed and validated across both discrete PCIe GPUs (**RTX 3060 Ti 8 GB, x86_64, TRT-LLM 1.2.0**) and Unified Memory edge silicon (**NVIDIA Jetson Orin Nano Super 8 GB UMA, aarch64, TRT-LLM 0.12.0**), achieving **2.08x greedy speedup (50 tok/s)** and **2.02x stochastic speedup (47.7 tok/s)** on Jetson (`0.5B + 3B`), and **1.98x greedy / 2.07x stochastic speedup (207.1 tok/s)** on desktop (`0.5B + 7B`) with **bit-exact greedy output** matching Target-only autoregressive decoding.
 
 > Built with the same zero-allocation RAII CUDA primitives (`Block<T>`, `HostStagingBlock<T>`, `CudaStream`, `CudaEvent`, `CudaError`) pioneered in [ZeroHostCopyInference](https://github.com/igkho/ZeroHostCopyInference).
 
@@ -40,7 +40,11 @@ flowchart TD
   * **Constant-Memory Input Prep:** `PrepareForwardTensorsKernel` populates all 5 device metadata tensors (`input_ids`, `position_ids`, `last_token_ids`, `sequence_length`, `context_lengths`) in one launch.
   * **Fused Draft Chaining:** `ArgMaxAndPrepareDraftKernel` fuses 128-bit `float4`-vectorized vocabulary ArgMax (with deterministic lowest-index tie-breaking matching `std::max_element` and active-vocabulary masking `151,665` vs. `151,936`/`152,064`) with next-step Draft input preparation—eliminating inter-step host syncs and saving a kernel launch per draft token.
   * **Warp-Ballot Verification:** `VerifySpeculativeStep` runs parallel multi-row ArgMax across `K + 1` Target logit rows and resolves the exact acceptance length in a single warp via `__ballot_sync` + `__ffs`, writing a compact `SpeculativeVerifyResult` struct directly into `ZeroCopy` mapped memory.
-  * **Result:** Exactly **1 `cudaStreamSynchronize`** per speculative step, with verification + ArgMax accounting for **0.07%–0.11%** of runtime.
+    * **Result:** Exactly **1 `cudaStreamSynchronize`** per speculative step, with verification + ArgMax accounting for **0.07%–0.10%** of runtime on greedy GPU runs and **2.10%–2.57%** on stochastic GPU runs (including top-k/top-p filtering and residual resampling).
+
+* **Two-Stage Multi-Block GPU Sampling & Filtering (`SamplingKernels.cu`, `KernelPrimitives.h`):** Zero-D2H `temperature -> top_k -> softmax -> 256-bin top_p -> renorm` pipeline backed by `TwoStageSamplingScratch`, templated warp/block reductions (`WarpReduceFloat`, `BlockReduceFloat`, `BlockReduceMinMaxArgMax`), `float4` logit reads, and a hybrid single-block/tiled parallel inverse-CDF sampler (`SampleInverseCdfParallelDevice`).
+* **Lossless GPU Stochastic Speculative Verification (`SpeculativeVerifyKernels.cu`):** Stateless `Philox4x32-10` rejection sampling and residual resampling (`max(0, p - q)` for neural drafts; rejected-token masking for N-Gram drafts) across `K + 1` Target rows, with automatic CPU fallback when `-g` is omitted.
+
 * **CPU N-Gram Pre-Drafter + Generalized M-Token Draft KV Catch-up (`--ngram`):** Searches verified token history in L1 cache (`~0.3–3 µs/step`) for matching trailing 3–4-gram suffixes. On a hit, the neural Draft engine is bypassed completely; on the next neural step, `ConsumeDraftCatchupSlice()` reconciles the Draft KV cursor in a single fused chunked-context forward pass.
 * **8 GB Unified Memory (UMA) Engineering:**
   * **Zero-Heap-Copy Engine Loading (`MmapFileReader`):** Uses `mmap(PROT_READ, MAP_PRIVATE)` with `MADV_SEQUENTIAL` and `MADV_DONTNEED` so deserializing multi-gigabyte `rank0.engine` files never allocates a duplicate host `std::vector<char>` buffer in shared physical RAM.
@@ -52,35 +56,70 @@ flowchart TD
 
 ## Verified Benchmarks
 
-Benchmark prompt: 167-token C++17 code-editing prompt (`Add a cudaEventRecord helper method and comments to this existing C++17 class without changing the existing methods: ...`), greedy decoding (`--max-len 1024 --stop-on-eos -k 6 -g --ngram`). In all runs, Speculative output is **100% bit-identical** to Target-Only output.
+Benchmark prompt: 167-token C++17 code-editing prompt, `-k 6 --stop-on-eos --ngram`. Greedy runs are bit-exact with Target-only; stochastic runs (`-g --temperature 0.7 --top-p 0.8 --top-k 20`) compare independent EOS-terminated trajectories.
+
+<details>
+<summary>Full benchmark prompt (167 tokens)</summary>
+
+```text
+Add a cudaEventRecord helper method and comments to this existing C++17 class without changing the existing methods:
+class CudaStream {
+public:
+    CudaStream() {
+        cudaError_t err = cudaStreamCreate(&stream_);
+        if (err != cudaSuccess) throw std::runtime_error("Failed to create CUDA stream");
+    }
+    ~CudaStream() noexcept {
+        if (stream_) cudaStreamDestroy(stream_);
+    }
+    CudaStream(const CudaStream&) = delete;
+    CudaStream& operator=(const CudaStream&) = delete;
+    cudaStream_t get() const noexcept { return stream_; }
+private:
+    cudaStream_t stream_ = nullptr;
+}; 
+````
+</details>
 
 ### 1. NVIDIA Jetson Orin Nano Super 8 GB (25W, `sm_87`, JetPack 6.2 / TRT-LLM `0.12.0`)
 
-| Mode | Engines | Overall Throughput | Decode Throughput | Avg Latency | Speedup vs. Target |
+| Mode / Path | Engines | Overall Throughput | Decode Throughput | Avg Latency | Speedup vs. Target |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Draft-Only** | `Qwen2.5-Coder-0.5B` (INT8-WO) | `101 tok/s` | `105 tok/s` | `9.93 ms/tok` | — |
-| **Target-Only** | `Qwen2.5-Coder-3B` (INT8-WO) | `24.1 tok/s` | `24.3 tok/s` | `41.44 ms/tok` | `1.00x` |
-| **Speculative (`K=6`)** | `0.5B` + `3B` + CPU N-Gram | **`50 tok/s`** | **`51 tok/s`** | **`20.00 ms/tok`** | **`2.07x`** |
+| **Greedy Target-Only (`-g`)** | `3B` (INT8-WO) | `23.99 tok/s` | `24.16 tok/s` | `41.69 ms/tok` | `1.00x` |
+| **Greedy Speculative (`-g`)** | `0.5B` + `3B` + N-Gram | **`49.91 tok/s`** | **`50.82 tok/s`** | **`20.04 ms/tok`** | **`2.08x`** |
+| **Stochastic Draft-Only (`-g`)** | `0.5B` (INT8-WO) | `86.64 tok/s` | `94.02 tok/s` | `11.54 ms/tok` | — |
+| **Stochastic Target-Only (`-g`)** | `3B` (INT8-WO) | `23.64 tok/s` | `23.77 tok/s` | `42.30 ms/tok` | `1.00x` |
+| **Stochastic Speculative (`-g`)** | `0.5B` + `3B` + N-Gram | **`47.67 tok/s`** | **`48.56 tok/s`** | **`20.98 ms/tok`** | **`2.02x`** |
+| **Stochastic Draft-Only (CPU)** | `0.5B` (INT8-WO) | `20.97 tok/s` | `21.32 tok/s` | `47.68 ms/tok` | — |
+| **Stochastic Target-Only (CPU)** | `3B` (INT8-WO) | `16.03 tok/s` | `16.12 tok/s` | `62.40 ms/tok` | `1.00x` |
+| **Stochastic Speculative (CPU)** | `0.5B` + `3B` + N-Gram | `12.17 tok/s` | `12.20 tok/s` | `82.19 ms/tok` | `0.76x` |
 
-**Jetson Stage & Acceptance Telemetry (`431` tokens in `95` steps):**
-* **Bandwidth-Bound Proof:** Target-Only decode takes `41.07 ms/step` for 1 token, whereas Speculative Target verification evaluates **7 tokens (`K+1`) in `43.51 ms/step`** (+5.9% latency for 7x tokens).
-* **Draft Acceptance Rate:** `336 / 570` (**58.95%**), with **41.05%** of steps accepting all `6/6` draft tokens.
-* **N-Gram Pre-Drafter:** Bypassed the neural Draft GPU on **19 / 95 steps (20.0%)** with **60.53%** acceptance (`69 / 114`) at **`292.16 µs` total CPU lookup time**.
-* **Custom CUDA Kernel Overhead:** `6.16 ms` total across 95 steps (**0.07%** of active GPU time).
+**Jetson Telemetry Highlights:**
+* **Greedy GPU (`431` tok, `95` steps):** `58.95%` draft acceptance (`336 / 570`), `41.05%` (`6/6`) full-acceptance rate, N-Gram `19 / 95` hits (`60.53%`, `314.89 µs`), `GPU Verify + ArgMax` `6.11 ms` (`0.07%`).
+* **Stochastic GPU (`395` tok, `91` steps):** `55.68%` draft acceptance (`304 / 546`), `37.36%` (`6/6`) full-acceptance rate, N-Gram `25 / 91` hits (`54.67%`, `250.85 µs`), `GPU Verify + ArgMax` `173.08 ms` (`2.10%`).
+* **Stochastic CPU Fallback (`428` tok, `105` steps):** `51.27%` draft acceptance (`323 / 630`), N-Gram `26 / 105` hits (`54.49%`, `388.27 µs`), `Logits D2H + ArgMax` `17,223.24 ms` (`49.42%`—proving why `-g` is required for stochastic speed).
 
 ### 2. Desktop RTX 3060 Ti 8 GB (`sm_86`, x86_64 / TRT-LLM `1.2.0`)
 
-| Mode | Engines | Overall Throughput | Decode Throughput | Avg Latency | Speedup vs. Target |
+| Mode / Path | Engines | Overall Throughput | Decode Throughput | Avg Latency | Speedup vs. Target |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Draft-Only** | `Qwen2.5-Coder-0.5B` (INT8-WO) | `431 tok/s` | `476 tok/s` | `2.32 ms/tok` | — |
-| **Target-Only** | `Qwen2.5-Coder-7B` (INT4-GPTQ) | `103 tok/s` | `106 tok/s` | `9.70 ms/tok` | `1.00x` |
-| **Speculative (`K=6`)** | `0.5B` + `7B` + CPU N-Gram | **`205 tok/s`** | **`217 tok/s`** | **`4.88 ms/tok`** | **`1.99x`** |
+| **Greedy Draft-Only (`-g`)** | `0.5B` (INT8-WO) | `428.58 tok/s` | `473.04 tok/s` | `2.33 ms/tok` | — |
+| **Greedy Target-Only (`-g`)** | `7B` (INT4-GPTQ) | `102.53 tok/s` | `105.25 tok/s` | `9.75 ms/tok` | `1.00x` |
+| **Greedy Speculative (`-g`)** | `0.5B` + `7B` + N-Gram | **`203.23 tok/s`** | **`215.35 tok/s`** | **`4.92 ms/tok`** | **`1.98x`** |
+| **Greedy CPU (no `-g`)** | `0.5B` (INT8-WO) | `427.34 tok/s` | `471.91 tok/s` | `2.34 ms/tok` | — |
+| **Greedy CPU (no `-g`)** | `7B` (INT4-GPTQ) | `102.79 tok/s` | `105.28 tok/s` | `9.73 ms/tok` | `1.00x` |
+| **Greedy Speculative (no `-g`)** | `0.5B` + `7B` + N-Gram | **`204.62 tok/s`** | **`216.76 tok/s`** | **`4.89 ms/tok`** | **`1.99x`** |
+| **Stochastic Target-Only (`-g`)** | `7B` (INT4-GPTQ) | `100.21 tok/s` | `103.18 tok/s` | `9.98 ms/tok` | `1.00x` |
+| **Stochastic Speculative (`-g`)** | `0.5B` + `7B` + N-Gram | **`207.13 tok/s`** | **`219.36 tok/s`** | **`4.83 ms/tok`** | **`2.07x`** |
+| **Stochastic Draft-Only (CPU)** | `0.5B` (INT8-WO) | `172.47 tok/s` | `182.32 tok/s` | `5.80 ms/tok` | — |
+| **Stochastic Target-Only (CPU)** | `7B` (INT4-GPTQ) | `72.08 tok/s` | `73.45 tok/s` | `13.87 ms/tok` | `1.00x` |
+| **Stochastic Speculative (CPU)** | `0.5B` + `7B` + N-Gram | `73.00 tok/s` | `74.25 tok/s` | `13.70 ms/tok` | `1.01x` |
 
-**Desktop Stage & Acceptance Telemetry (`348` tokens in `77` steps, `4.52 tok/step`):**
-* **Bandwidth-Bound Proof:** Target-Only decode takes `9.40 ms/step` for 1 token (`3,260.11 ms / 347` decode steps), whereas Speculative Target verification evaluates **7 tokens (`K+1`) in `11.34 ms/step`** (+20.7% latency for 7x tokens).
-* **Draft Acceptance Rate:** `271 / 462` (**58.66%**), with **41.56%** of steps (`32 / 77`) accepting all `6/6` draft tokens.
-* **N-Gram Pre-Drafter:** Bypassed the neural Draft GPU on **19 / 77 steps (24.68%)** with **55.26%** acceptance (`63 / 114`) at **`29.16 µs` total CPU lookup time**.
-* **Custom CUDA Kernel Overhead:** `1.78 ms` total across 77 steps (**0.11%** of active GPU time).
+**Desktop Telemetry Highlights:**
+* **Greedy GPU (`348` tok, `77` steps):** `58.66%` draft acceptance (`271 / 462`), `41.56%` (`6/6`) full-acceptance rate, N-Gram `19 / 77` hits (`55.26%`, `23.06 µs`), `GPU Verify + ArgMax` `1.78 ms` (`0.10%`).
+* **Greedy CPU (`348` tok, `77` steps):** `58.66%` draft acceptance (`271 / 462`), `41.56%` (`6/6`) full-acceptance rate, N-Gram `19 / 77` hits (`55.26%`, `22.41 µs`), host D2H + ArgMax fallback (no GPU verify timer recorded).
+* **Stochastic GPU (`359` tok, `77` steps):** `61.04%` draft acceptance (`282 / 462`), `42.86%` (`6/6`) full-acceptance rate, N-Gram `25 / 77` hits (`54.67%`, `23.23 µs`), `GPU Verify + ArgMax` `44.40 ms` (`2.57%`).
+* **Stochastic CPU Fallback (`372` tok, `77` steps):** `63.85%` draft acceptance (`295 / 462`), N-Gram `20 / 77` hits (`50.00%`, `32.65 µs`), `Logits D2H + ArgMax` `3,283.71 ms` (`64.83%`).
 
 ### Engineering Note: 7B Compilation Ceiling on Jetson Orin Nano 8 GB UMA
 
@@ -385,12 +424,16 @@ trtllm-build \
 | `--max-len` | `256` | Maximum new tokens to generate |
 | `--stop-on-eos` | `false` | Stop immediately on `<|im_end|>` or `<|endoftext|>` |
 | `-p, --prompt` | C++17 RAII prompt | User prompt wrapped automatically in Qwen2.5 ChatML format |
+| `--temperature` | `0.0` | Sampling temperature (`<= 0` for greedy ArgMax) |
+| `--top-p` | `1.0` | Nucleus sampling threshold in `(0, 1]` |
+| `--top-k` | `0` | Top-K vocabulary truncation (`0` disables, `1` forces greedy) |
+| `--seed` | `42` | Deterministic `Philox4x32-10` RNG seed |
 
 ---
 
 ## Roadmap & Future Work
 
-1. **Stochastic Speculative Rejection Sampling (`--temperature` / `--top-p` / `--top-k`):** Extend `VerificationKernels.cu` from greedy verification to lossless GPU rejection sampling with Philox RNG and residual distribution resampling (`max(0, p - q)`), unlocking non-greedy chat and reasoning workloads.
+1. ~~**Stochastic Speculative Rejection Sampling (`--temperature` / `--top-p` / `--top-k`):**~~ Implemented in Phases 1–4 with two-stage multi-block GPU filtering, `Philox4x32-10` inverse-CDF sampling, and residual resampling (`2.02x` on Jetson, `2.07x` on RTX 3060 Ti).
 2. **OpenAI-Compatible Streaming HTTP Server (`/v1/chat/completions` + SSE):** Embed a lightweight C++17 HTTP server (`cpp-httplib`) with token-streaming callbacks, UTF-8 boundary buffering, multi-turn ChatML formatting, and KV prefix reuse so the runtime drops directly into Open WebUI, Continue.dev, Cline, and standard OpenAI SDKs.
 3. **Asymmetric Multi-GPU Tensor Parallelism (`TP=1` Draft + `TP=2` Target via MPI/NCCL):** Keep the lightweight `0.5B` Draft engine single-rank on Rank 0 while sharding `7B`/`14B` Target engines across 2 GPUs, using single-sync `ncclBroadcast` for draft proposals and optional distributed ArgMax (`ncclAllGather` on top-1 pairs instead of full-vocabulary logits).
 4. **Next-Gen Architectures (`Qwen3` / `Qwen4`) via NVIDIA TensorRT Edge-LLM & Profile-Guided CUDA Graphs:** Explore NVIDIA's pure-C++ TensorRT Edge-LLM stack (EAGLE3 / DFlash / JetSpec) for `Qwen3` and `Qwen4` edge/desktop deployment, alongside `nsys`-guided CUDA Graph capture for fixed-shape 1-token Draft steps.

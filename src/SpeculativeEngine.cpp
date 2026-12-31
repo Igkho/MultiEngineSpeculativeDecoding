@@ -7,6 +7,19 @@
 #include <cmath>
 #include <numeric>
 
+// Add NVTX scoped ranges to attribute TRT-LLM unnamed kernels to pipeline stages.
+#include <nvtx3/nvToolsExt.h>
+
+namespace {
+// RAII helper for NVTX push/pop ranges.
+struct NvtxScopedRange {
+    explicit NvtxScopedRange(const char* name) noexcept { nvtxRangePushA(name); }
+    ~NvtxScopedRange() noexcept { nvtxRangePop(); }
+    NvtxScopedRange(const NvtxScopedRange&) = delete;
+    NvtxScopedRange& operator=(const NvtxScopedRange&) = delete;
+};
+} // namespace
+
 using namespace cuda;
 
 namespace mespdec {
@@ -19,6 +32,8 @@ inline bool IsEosToken(int32_t token_id) noexcept {
 }
 
 } // namespace
+
+
 
 // ============================================================================
 // SpeculativeEngine Implementation
@@ -185,7 +200,8 @@ CudaError SpeculativeEngine::RunAutoregressive(SingleEngineSession& session,
 
             CUDA_TRY(verify_timer_.Start(*stream_));
             CUDA_TRY(session.EnqueueSampleToDevice(0, z_draft_proposals_.data(),
-                                                   sampling, rng_step_counter_++));
+                                                   sampling, rng_step_counter_++,
+                                                   session.GetSampleProbsScratch()));
             CUDA_TRY(verify_timer_.Stop(*stream_));
 
             CUDA_TRY(cudaStreamSynchronize(*stream_));
@@ -554,11 +570,15 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
 
     // 1. Prefill both Draft and Target engines with the prompt
     stage_sw.Start();
-    CUDA_TRY(draft_session_->Forward(prompt_tokens, 0,
-                                     /*is_context=*/true, 1, use_gpu_verify));
-    CUDA_TRY(target_session_->Forward(prompt_tokens, 0,
-                                     /*is_context=*/true, 1, use_gpu_verify));
-    CUDA_TRY(cudaStreamSynchronize(*stream_));
+    {
+        // Label prefill phase.
+        NvtxScopedRange range("Speculative_Prefill");
+        CUDA_TRY(draft_session_->Forward(prompt_tokens, 0,
+                                         /*is_context=*/true, 1, use_gpu_verify));
+        CUDA_TRY(target_session_->Forward(prompt_tokens, 0,
+                                         /*is_context=*/true, 1, use_gpu_verify));
+        CUDA_TRY(cudaStreamSynchronize(*stream_));
+    }
     result.prefill_ms = stage_sw.StopMs();
 
     int32_t verified_kv_len = prompt_len;
@@ -600,9 +620,10 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
 
         // Branch between the Single-Sync GPU Pipeline (-g) and the Standard CPU Path
         if (use_gpu_verify) {
-            // int32_t draft_kv_cursor = verified_kv_len;
 
             if (!used_ngram_step) {
+                // Label K-step Draft forward + sampling/prep.
+                NvtxScopedRange range("Speculative_Draft_K");
 
                 const int32_t draft_vocab = draft_session_->GetConfig().vocab_size;
                 const bool has_draft_prob_buf =
@@ -641,17 +662,26 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
                         if (!has_draft_prob_buf) {
                             CUDA_GENERAL_ERROR("d_draft_probs_ capacity insufficient for stochastic drafting");
                         }
-                        // For the tail step (d + 1 == cur_k), next-step tensors are unused,
-                        // so pass dummy/current cursor values safely or keep a no-op/next prep.
-                        const int32_t prep_past_kv = (d + 1 < cur_k) ? next_past_kv : next_past_kv;
-                        CUDA_TRY(draft_session_->EnqueueSampleAndPrepareNextDraft(0,
-                                                                                  sampling,
-                                                                                  rng_step_counter_++,
-                                                                                  d,
-                                                                                  out_tok_ptr,
-                                                                                  d_draft_probs_.data(),
-                                                                                  prep_past_kv,
-                                                                                  prompt_len));
+                        // Only prepare next-step tensors when another draft step follows.
+                        const int32_t prep_past_kv = (d + 1 < cur_k) ? next_past_kv : -1;
+                        if (d + 1 < cur_k) {
+                            CUDA_TRY(draft_session_->EnqueueSampleAndPrepareNextDraft(0,
+                                                                                      sampling,
+                                                                                      rng_step_counter_++,
+                                                                                      d,
+                                                                                      out_tok_ptr,
+                                                                                      d_draft_probs_.data(),
+                                                                                      prep_past_kv,
+                                                                                      prompt_len,
+                                                                                      draft_session_->GetSamplingScratch()));
+                        } else {
+                            CUDA_TRY(draft_session_->EnqueueSampleToDevice(0,
+                                                                           out_tok_ptr,
+                                                                           sampling,
+                                                                           rng_step_counter_++,
+                                                                           d_draft_probs_.data() +
+                                                                            static_cast<size_t>(d) * draft_vocab));
+                        }
                     }
                 }
                 CUDA_TRY(draft_fwd_timer_.Stop(*stream_));
@@ -663,56 +693,69 @@ CudaError SpeculativeEngine::RunSpeculative(const std::vector<int32_t>& prompt_t
             result.drafted_tokens += cur_k;
 
             // Enqueue Target verification reading z_draft_proposals_[0..cur_k-1] on the GPU
-            CUDA_TRY(target_fwd_timer_.Start(*stream_));
-            CUDA_TRY(target_session_->ForwardTargetVerificationFromDevice(
-                bonus_token, z_draft_proposals_.data(), cur_k, verified_kv_len));
-            CUDA_TRY(target_fwd_timer_.Stop(*stream_));
+            {
+                // Label Target (K+1) verification forward.
+                NvtxScopedRange range("Speculative_Target_Verify_Fwd");
+
+                CUDA_TRY(target_fwd_timer_.Start(*stream_));
+                CUDA_TRY(target_session_->ForwardTargetVerificationFromDevice(
+                    bonus_token, z_draft_proposals_.data(), cur_k, verified_kv_len));
+                CUDA_TRY(target_fwd_timer_.Stop(*stream_));
+            }
 
             // Enqueue parallel Target ArgMax + Warp-Ballot Verification on the GPU
             auto* verify_res_ptr = z_verify_result_raw_.data();
             const auto& target_cfg = target_session_->GetConfig();
-            CUDA_TRY(verify_timer_.Start(*stream_));
-            if (sampling.IsGreedy()) {
-                CUDA_TRY(VerifySpeculativeStep(target_session_->GetDeviceLogitsPtr(),
-                                               target_cfg.vocab_size,
-                                               target_cfg.vocab_size_padded,
-                                               z_draft_proposals_.data(),
-                                               cur_k,
-                                               d_target_choices_scratch_.data(),
-                                               verify_res_ptr,
-                                               *stream_));
-            } else {
-                const bool has_stoch_scratch =
-                    (prob_vocab_size_ >= target_cfg.vocab_size) &&
-                    (d_target_probs_.size() >= static_cast<size_t>(cur_k + 1) * target_cfg.vocab_size) &&
-                    (d_accept_flags_.size() >= static_cast<size_t>(cur_k));
-                if (!has_stoch_scratch) {
-                    CUDA_GENERAL_ERROR("Stochastic verification scratch buffers not allocated for cur_k");
+            {
+                // Label GPU verification kernel(s).
+                NvtxScopedRange range("Speculative_GPU_Verify");
+
+                CUDA_TRY(verify_timer_.Start(*stream_));
+                if (sampling.IsGreedy()) {
+                    CUDA_TRY(VerifySpeculativeStep(target_session_->GetDeviceLogitsPtr(),
+                                                   target_cfg.vocab_size,
+                                                   target_cfg.vocab_size_padded,
+                                                   z_draft_proposals_.data(),
+                                                   cur_k,
+                                                   d_target_choices_scratch_.data(),
+                                                   verify_res_ptr,
+                                                   *stream_));
+                } else {
+                    const bool has_stoch_scratch =
+                        (prob_vocab_size_ >= target_cfg.vocab_size) &&
+                        (d_target_probs_.size() >= static_cast<size_t>(cur_k + 1) * target_cfg.vocab_size) &&
+                        (d_accept_flags_.size() >= static_cast<size_t>(cur_k));
+                    if (!has_stoch_scratch) {
+                        CUDA_GENERAL_ERROR("Stochastic verification scratch buffers not allocated for cur_k");
+                    }
+                    if (draft_session_->GetConfig().vocab_size != target_cfg.vocab_size) {
+                        CUDA_GENERAL_ERROR("Stochastic verification needs draft and target vocabs alignment");
+                    }
+                    CUDA_TRY(VerifySpeculativeStepStochastic(
+                        target_session_->GetDeviceLogitsPtr(),
+                        target_cfg.vocab_size,
+                        target_cfg.vocab_size_padded,
+                        z_draft_proposals_.data(),
+                        used_ngram_step ? nullptr : d_draft_probs_.data(),
+                        /*is_ngram_draft=*/used_ngram_step,
+                        cur_k,
+                        sampling,
+                        rng_step_counter_++,
+                        d_target_probs_.data(),
+                        d_accept_flags_.data(),
+                        d_target_choices_scratch_.data(),
+                        verify_res_ptr,
+                        *stream_));
                 }
-                if (draft_session_->GetConfig().vocab_size != target_cfg.vocab_size) {
-                    CUDA_GENERAL_ERROR("Stochastic verification needs draft and target vocabs alignment");
-                }
-                CUDA_TRY(VerifySpeculativeStepStochastic(
-                    target_session_->GetDeviceLogitsPtr(),
-                    target_cfg.vocab_size,
-                    target_cfg.vocab_size_padded,
-                    z_draft_proposals_.data(),
-                    used_ngram_step ? nullptr : d_draft_probs_.data(),
-                    /*is_ngram_draft=*/used_ngram_step,
-                    cur_k,
-                    sampling,
-                    rng_step_counter_++,
-                    d_target_probs_.data(),
-                    d_accept_flags_.data(),
-                    d_target_choices_scratch_.data(),
-                    verify_res_ptr,
-                    *stream_));
+                CUDA_TRY(verify_timer_.Stop(*stream_));
             }
-            CUDA_TRY(verify_timer_.Stop(*stream_));
+            {
+                // Label sync.
+                NvtxScopedRange range("Speculative_GPU_Sync");
 
-            // SINGLE STREAM SYNCHRONIZATION FOR THE ENTIRE SPECULATIVE STEP!
-            CUDA_TRY(cudaStreamSynchronize(*stream_));
-
+                // SINGLE STREAM SYNCHRONIZATION FOR THE ENTIRE SPECULATIVE STEP!
+                CUDA_TRY(cudaStreamSynchronize(*stream_));
+            }
             if (!used_ngram_step) {
                 float dfwd_ms = 0.0f;
                 CUDA_TRY(draft_fwd_timer_.ElapsedMs(dfwd_ms, false));
